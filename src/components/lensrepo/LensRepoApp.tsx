@@ -1,19 +1,65 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Github, ExternalLink, Check, Circle, Copy, Menu, X, Download, ChevronRight, Folder, FolderOpen, FileCode2, FileText, Search, PanelRightOpen, ArrowLeft, ArrowRight, TerminalSquare } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { analyzeRepository, askLensAgent, generateReport, getRepositoryFile, repositoryFiles, searchRepository, tree, type FileData, type SearchResult } from "@/lib/lensrepo-data";
+import {
+  analyzeRepository,
+  askLensAgent,
+  generateReport,
+  getRepositoryFile,
+  repositoryFiles,
+  searchRepository,
+  type FileData,
+  type SearchResult
+} from "@/lib/lensrepo-data";
 
 type Stage = "landing" | "analyzing" | "workspace";
 type WorkspaceView = "explore" | "find" | "report";
-type TreeNode = { name: string; type: string; path?: string; children?: readonly TreeNode[] };
+type TreeNode = {
+  name: string;
+  type: "folder" | "file";
+  path?: string;
+  children?: TreeNode[];
+};
+
+type GitHubTreeItem = {
+  path: string;
+  type: "blob" | "tree";
+};
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+function buildRepositoryTree(items: GitHubTreeItem[]): TreeNode[] {
+  const root: TreeNode[] = [];
+
+  for (const item of items) {
+    const parts = item.path.split("/");
+    let current = root;
+
+    parts.forEach((part, index) => {
+      const isLast = index === parts.length - 1;
+
+      let node = current.find((child) => child.name === part);
+
+      if (!node) {
+        node = isLast && item.type === "blob"
+          ? { name: part, type: "file", path: item.path }
+          : { name: part, type: "folder", children: [] };
+        current.push(node);
+      }
+
+      if (node.children) {
+        current = node.children;
+      }
+    });
+  }
+
+  return root;
+}
 
 function Brand({ compact = false, onHome }: { compact?: boolean; onHome?: () => void }) {
   const content = <><span className="grid size-8 place-items-center border border-primary/50 bg-primary/10 text-primary"><Search size={17} strokeWidth={2.2} /></span><span className={compact ? "text-sm font-semibold" : "text-base font-semibold"}>Lens<span className="text-primary">Repo</span></span></>;
   return onHome ? <button type="button" onClick={onHome} aria-label="Return to LensRepo home" className="flex items-center gap-2.5 text-left">{content}</button> : <div className="flex items-center gap-2.5">{content}</div>;
 }
 
-function Landing({ onAnalyze }: { onAnalyze: (url: string) => void }) {
+function Landing({ onAnalyze, error }: { onAnalyze: (url: string) => void; error?: string | null }) {
   const [url, setUrl] = useState("");
   const [focused, setFocused] = useState(false);
   const valid = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?$/.test(url.trim());
@@ -36,7 +82,7 @@ function Landing({ onAnalyze }: { onAnalyze: (url: string) => void }) {
               <input id="repo-url" value={url} onChange={(e) => setUrl(e.target.value)} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} placeholder="https://github.com/username/repository" className="min-w-0 bg-transparent px-3 py-4 font-mono text-sm text-foreground outline-none placeholder:text-muted-foreground/60" aria-describedby="url-status" />
               <Button type="submit" disabled={!valid} className="group mr-1 h-11 px-5">Analyze <ArrowRight size={16} className="transition-transform group-hover:translate-x-0.5" /></Button>
             </div>
-            <div id="url-status" className="mt-2 h-5 font-mono text-xs">{url && <span className={valid ? "text-primary" : "text-accent"}>{valid ? "Repository URL recognized" : "Enter a complete github.com repository URL"}</span>}</div>
+            <div id="url-status" className="mt-2 min-h-5 font-mono text-xs">{error ? <span className="text-accent">{error}</span> : url && <span className={valid ? "text-primary" : "text-accent"}>{valid ? "Repository URL recognized" : "Enter a complete github.com repository URL"}</span>}</div>
           </form>
         </div>
         <div className="hidden border-l border-border pl-8 lg:block">
@@ -73,20 +119,55 @@ function TreeItem({ node, depth, selected, onSelect }: { node: TreeNode; depth: 
   </Button>{folder && open && <div className="tree-children">{node.children?.map((child) => <TreeItem key={`${node.name}-${child.name}`} node={child} depth={depth + 1} selected={selected} onSelect={onSelect} />)}</div>}</div>;
 }
 
-function RepoTree({ selected, onSelect }: { selected: string; onSelect: (path: string) => void }) {
-  return <aside className="h-full overflow-y-auto bg-sidebar"><div className="flex h-10 items-center justify-between border-b border-border px-3"><span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Project</span><span className="font-mono text-[10px] text-muted-foreground">142 files</span></div><div className="py-2">{tree.map((node) => <TreeItem key={node.name} node={node} depth={0} selected={selected} onSelect={onSelect} />)}</div></aside>;
+function RepoTree({
+  selected,
+  onSelect,
+  tree,
+}: {
+  selected: string;
+  onSelect: (path: string) => void;
+  tree: TreeNode[];
+}) {
+  return (
+    <aside className="h-full overflow-y-auto bg-sidebar">
+      <div className="flex h-10 items-center justify-between border-b border-border px-3">
+        <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+          Project
+        </span>
+        <span className="font-mono text-[10px] text-muted-foreground">
+          {tree.length} roots
+        </span>
+      </div>
+
+      <div className="py-2">
+        {tree.map((node) => (
+          <TreeItem
+            key={node.path || node.name}
+            node={node}
+            depth={0}
+            selected={selected}
+            onSelect={onSelect}
+          />
+        ))}
+      </div>
+    </aside>
+  );
 }
 
-function CodeViewer({ file, onCopy }: { file: FileData; onCopy: () => void }) {
+function CodeViewer({ file, onCopy, repoUrl, branch }: { file: FileData; onCopy: () => void; repoUrl: string; branch: string }) {
   const lines = file.content.split("\n");
   const colorLine = (line: string) => {
     const parts = line.split(/(import|from|export|async|function|return|if|throw|new|await|const|type|Promise|Response|string|void)/g);
     return parts.map((part, i) => ["import","from","export","async","function","return","if","throw","new","await","const","type"].includes(part) ? <span key={i} className="text-syntax-keyword">{part}</span> : ["Promise","Response","string","void"].includes(part) ? <span key={i} className="text-syntax-type">{part}</span> : <span key={i}>{part}</span>);
   };
-  return <section className="flex h-full min-w-0 flex-col bg-code"><header className="grid h-11 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-border bg-surface px-3"><div className="flex min-w-0 items-center gap-2"><FileCode2 size={14} className="shrink-0 text-primary" /><span className="truncate font-mono text-xs">{file.path}</span><span className="hidden border-l border-border pl-2 font-mono text-[10px] text-muted-foreground sm:inline">{file.language}</span></div><div className="flex"><Button variant="ghost" size="icon" onClick={onCopy} title="Copy file"><Copy size={14} /></Button><a href={`https://github.com/HarshitaGupta/lensrepo/blob/main/${file.path}`} target="_blank" rel="noreferrer" className="icon-link" title="Open file on GitHub"><Github size={14} /></a></div></header>
+  return <section className="flex h-full min-w-0 flex-col bg-code"><header className="grid h-11 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-border bg-surface px-3"><div className="flex min-w-0 items-center gap-2"><FileCode2 size={14} className="shrink-0 text-primary" /><span className="truncate font-mono text-xs">{file.path}</span><span className="hidden border-l border-border pl-2 font-mono text-[10px] text-muted-foreground sm:inline">{file.language}</span></div><div className="flex"><Button variant="ghost" size="icon" onClick={onCopy} title="Copy file"><Copy size={14} /></Button><a href={`${repoUrl.replace(/\/$/, "")}/blob/${encodeURIComponent(branch)}/${file.path.split("/").map(encodeURIComponent).join("/")}`} target="_blank" rel="noreferrer" className="icon-link" title="Open file on GitHub"><Github size={14} /></a></div></header>
     <div className="min-h-0 flex-1 overflow-auto p-4 font-mono text-[12px] leading-6 sm:p-5 sm:text-[13px]">{lines.map((line, index) => <div key={`${index}-${line}`} className="grid grid-cols-[2rem_minmax(max-content,1fr)] text-code-foreground"><span className="select-none pr-4 text-right text-muted-foreground/45">{index + 1}</span><code className="whitespace-pre pr-8">{colorLine(line)}</code></div>)}</div>
     <footer className="flex h-7 items-center justify-end gap-4 border-t border-border px-3 font-mono text-[10px] text-muted-foreground"><span>UTF-8</span><span>LF</span><span>{file.language}</span></footer>
   </section>;
+}
+
+function FilePlaceholder({ children }: { children: ReactNode }) {
+  return <section className="grid h-full place-items-center bg-code p-6 text-center"><p className="max-w-md text-sm leading-6 text-muted-foreground">{children}</p></section>;
 }
 
 function SearchPanel({ onOpenFile }: { onOpenFile: (path: string) => void }) {
@@ -122,25 +203,25 @@ function AgentPanel({ onOpenFile, onClose }: { onOpenFile: (path: string) => voi
   return <aside className="flex h-full min-w-0 flex-col bg-sidebar"><header className="grid min-h-14 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-border px-4"><div><p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-primary">Lens Agent</p><p className="mt-0.5 text-[11px] text-muted-foreground">Ask about this repository.</p></div>{onClose && <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close Lens Agent"><X size={16} /></Button>}</header><div className="min-h-0 flex-1 overflow-y-auto p-4">{!question ? <div className="space-y-2"><p className="mb-4 font-mono text-[10px] uppercase text-muted-foreground">Suggested queries</p>{suggestions.map((item) => <Button key={item} variant="ghost" className="h-auto w-full justify-between border border-border px-3 py-3 text-left text-xs font-normal" onClick={() => void ask(item)}><span>{item}</span><ChevronRight size={14} /></Button>)}</div> : <div className="space-y-5"><div><p className="mb-2 font-mono text-[9px] uppercase tracking-[0.15em] text-muted-foreground">Query</p><p className="text-sm leading-6 text-foreground">{question}</p></div>{loading ? <div className="border-l border-primary py-2 pl-3 font-mono text-xs text-primary">Inspecting indexed sources…</div> : answer && <div className="agent-answer border-l-2 border-primary pl-3"><p className="text-sm leading-6 text-foreground">{answer.text}</p><p className="mt-5 font-mono text-[9px] uppercase tracking-[0.15em] text-muted-foreground">Sources</p><div className="mt-2">{answer.sources.map((source) => <Button key={source} variant="ghost" className="h-8 w-full justify-start border-0 px-1 font-mono text-[11px] text-primary" onClick={() => onOpenFile(source)}><FileCode2 size={13} /> {source}</Button>)}</div></div>}</div>}</div><form className="border-t border-border p-3" onSubmit={(e) => { e.preventDefault(); void ask(input); }}><div className="grid grid-cols-[minmax(0,1fr)_auto] items-center border border-border bg-code focus-within:border-primary"><input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about this repository..." className="min-w-0 bg-transparent px-3 py-3 text-xs outline-none placeholder:text-muted-foreground/70" /><Button type="submit" size="icon" variant="ghost" disabled={!input.trim()} aria-label="Ask Lens Agent"><ArrowRight size={15} /></Button></div></form></aside>;
 }
 
-function Workspace({ owner, name, repoUrl, onBack }: { owner: string; name: string; repoUrl: string; onBack: () => void }) {
-  const [view, setView] = useState<WorkspaceView>("explore"); const [selectedPath, setSelectedPath] = useState("src/auth/login.ts"); const [file, setFile] = useState(repositoryFiles[0]); const [treeOpen, setTreeOpen] = useState(false); const [agentOpen, setAgentOpen] = useState(false); const [copied, setCopied] = useState(false);
-  function openFile(path: string) { void getRepositoryFile(path).then((next) => { if (next) setFile(next); setSelectedPath(path); setView("explore"); setTreeOpen(false); }); }
+function Workspace({ owner, name, repoUrl, defaultBranch, repoTree, onBack }: { owner: string; name: string; repoUrl: string; defaultBranch: string; repoTree: TreeNode[]; onBack: () => void }) {
+  const [view, setView] = useState<WorkspaceView>("explore"); const [selectedPath, setSelectedPath] = useState(""); const [file, setFile] = useState<FileData | null>(null); const [fileLoading, setFileLoading] = useState(false); const [fileError, setFileError] = useState<string | null>(null); const [treeOpen, setTreeOpen] = useState(false); const [agentOpen, setAgentOpen] = useState(false); const [copied, setCopied] = useState(false); const fileRequest = useRef(0);
+  function openFile(path: string) { const requestId = fileRequest.current + 1; fileRequest.current = requestId; setSelectedPath(path); setView("explore"); setTreeOpen(false); setFile(null); setFileLoading(true); setFileError(null); void getRepositoryFile(owner, name, path, defaultBranch).then((next) => { if (fileRequest.current !== requestId) return; setFile(next); }).catch((error: unknown) => { if (fileRequest.current !== requestId) return; setFileError(error instanceof Error ? error.message : "Failed to fetch repository file"); }).finally(() => { if (fileRequest.current === requestId) setFileLoading(false); }); }
   async function copy() { await navigator.clipboard.writeText(file?.content || ""); setCopied(true); window.setTimeout(() => setCopied(false), 1200); }
-  const main = view === "explore" ? <CodeViewer file={file ?? repositoryFiles[0]} onCopy={() => void copy()} /> : view === "find" ? <SearchPanel onOpenFile={openFile} /> : <ReportPanel />;
+  const main = view === "explore" ? fileLoading ? <FilePlaceholder>Loading {selectedPath}...</FilePlaceholder> : fileError ? <FilePlaceholder>Unable to load {selectedPath}: {fileError}</FilePlaceholder> : file ? <CodeViewer file={file} onCopy={() => void copy()} repoUrl={repoUrl} branch={defaultBranch} /> : <FilePlaceholder>Select a file from the repository tree to inspect its contents.</FilePlaceholder> : view === "find" ? <SearchPanel onOpenFile={openFile} /> : <ReportPanel />;
   const tabs: Array<{ id: WorkspaceView | "agent"; label: string; icon: ReactNode }> = [{ id: "explore", label: "Explore", icon: <FileCode2 size={15} /> }, { id: "find", label: "Find", icon: <Search size={15} /> }, { id: "report", label: "Report", icon: <FileText size={15} /> }, { id: "agent", label: "Lens Agent", icon: <PanelRightOpen size={15} /> }];
   return <main className="flex h-dvh min-h-[42rem] flex-col overflow-hidden bg-background text-foreground"><header className="grid min-h-16 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-border bg-surface px-3 sm:px-4"><div className="flex min-w-0 items-center gap-2 sm:gap-3"><Button variant="ghost" size="icon-lg" onClick={onBack} aria-label="Back to repository URL"><ArrowLeft size={18} /></Button><Brand compact onHome={onBack} /><span className="hidden h-5 w-px bg-border sm:block" /><div className="hidden min-w-0 sm:block"><p className="truncate text-sm font-medium">{name}</p><p className="truncate font-mono text-[10px] text-muted-foreground">{owner} / {name}</p></div></div><div className="flex items-center gap-2"><div className="hidden items-center gap-3 font-mono text-[11px] text-muted-foreground lg:flex"><span><i className="mr-1 inline-block size-1.5 bg-chart-2" />TypeScript</span><span>142 files</span><span className="text-primary"><Check size={12} className="inline" /> Analyzed</span></div><a href={repoUrl} target="_blank" rel="noreferrer" className="open-github"><Github size={15} /><span className="hidden sm:inline">Open on GitHub</span><ExternalLink size={13} /></a></div></header>
     <nav className="flex h-13 items-center border-b border-border bg-background px-2"><Button variant="ghost" size="icon-lg" className="md:hidden" onClick={() => setTreeOpen(true)} aria-label="Open repository tree"><Menu size={18} /></Button>{tabs.map((tab) => <Button key={tab.id} variant="ghost" className={`workspace-tab h-13 border-x-0 border-t-0 px-3 ${tab.id !== "agent" && view === tab.id ? "is-active" : ""} ${tab.id === "agent" ? "ml-auto xl:hidden" : ""}`} onClick={() => tab.id === "agent" ? setAgentOpen(true) : setView(tab.id)}>{tab.icon}<span className={tab.id === "agent" ? "hidden sm:inline" : ""}>{tab.label}</span></Button>)}</nav>
-    <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[14rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_19rem]"><div className="hidden min-h-0 border-r border-border md:block"><RepoTree selected={selectedPath} onSelect={openFile} /></div><div className="min-h-0 min-w-0">{main}</div><div className="hidden min-h-0 border-l border-border xl:block"><AgentPanel onOpenFile={openFile} /></div></div>
-    {treeOpen && <div className="fixed inset-0 z-40 bg-overlay md:hidden" onClick={() => setTreeOpen(false)}><div className="h-full w-[82%] max-w-xs border-r border-border" onClick={(e) => e.stopPropagation()}><div className="flex h-12 items-center justify-between border-b border-border bg-sidebar px-3"><span className="text-xs font-semibold">Repository</span><Button variant="ghost" size="icon" onClick={() => setTreeOpen(false)}><X size={16} /></Button></div><RepoTree selected={selectedPath} onSelect={openFile} /></div></div>}
+    <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[14rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_19rem]"><div className="hidden min-h-0 border-r border-border md:block"><RepoTree tree={repoTree} selected={selectedPath} onSelect={openFile} /></div><div className="min-h-0 min-w-0">{main}</div><div className="hidden min-h-0 border-l border-border xl:block"><AgentPanel onOpenFile={openFile} /></div></div>
+    {treeOpen && <div className="fixed inset-0 z-40 bg-overlay md:hidden" onClick={() => setTreeOpen(false)}><div className="h-full w-[82%] max-w-xs border-r border-border" onClick={(e) => e.stopPropagation()}><div className="flex h-12 items-center justify-between border-b border-border bg-sidebar px-3"><span className="text-xs font-semibold">Repository</span><Button variant="ghost" size="icon" onClick={() => setTreeOpen(false)}><X size={16} /></Button></div><RepoTree tree={repoTree} selected={selectedPath} onSelect={openFile} /></div></div>}
     {agentOpen && <div className="fixed inset-0 z-50 xl:hidden"><AgentPanel onOpenFile={(path) => { openFile(path); setAgentOpen(false); }} onClose={() => setAgentOpen(false)} /></div>}{copied && <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 border border-primary bg-surface px-3 py-2 font-mono text-xs text-primary">File copied</div>}
   </main>;
 }
 
 export function LensRepoApp() {
-  const [stage, setStage] = useState<Stage>("landing"); const [url, setUrl] = useState("https://github.com/HarshitaGupta/lensrepo"); const [repo, setRepo] = useState({ owner: "HarshitaGupta", name: "lensrepo" });
+  const [stage, setStage] = useState<Stage>("landing"); const [url, setUrl] = useState("https://github.com/HarshitaGupta/lensrepo"); const [analysisError, setAnalysisError] = useState<string | null>(null); const [repo, setRepo] = useState<{ owner: string; name: string; defaultBranch: string; tree: GitHubTreeItem[] }>({ owner: "HarshitaGupta", name: "lensrepo", defaultBranch: "main", tree: [] });
   const complete = useMemo(() => () => setStage("workspace"), []);
-  async function start(value: string) { setUrl(value); setStage("analyzing"); setRepo(await analyzeRepository(value)); }
-  if (stage === "landing") return <Landing onAnalyze={(value) => void start(value)} />;
+  async function start(value: string) { setUrl(value); setAnalysisError(null); setStage("analyzing"); try { setRepo(await analyzeRepository(value)); } catch (error: unknown) { setStage("landing"); setAnalysisError(error instanceof Error ? error.message : "Failed to analyze repository"); } }
+  if (stage === "landing") return <Landing onAnalyze={(value) => void start(value)} error={analysisError} />;
   if (stage === "analyzing") return <Analysis repo={url} onComplete={complete} onBack={() => setStage("landing")} />;
-  return <Workspace owner={repo.owner} name={repo.name} repoUrl={url} onBack={() => setStage("landing")} />;
+  return <Workspace owner={repo.owner} name={repo.name} repoUrl={url} defaultBranch={repo.defaultBranch} repoTree={buildRepositoryTree(repo.tree)} onBack={() => setStage("landing")} />;
 }

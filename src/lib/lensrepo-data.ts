@@ -117,9 +117,42 @@ export const tree = [
 ] as const;
 
 export async function analyzeRepository(url: string) {
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  const parts = url.replace(/\/$/, "").split("/");
-  return { owner: parts.at(-2) || "HarshitaGupta", name: parts.at(-1) || "lensrepo" };
+  let response: Response;
+  try {
+    response = await fetch("http://localhost:5000/api/github/analyze", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ url }),
+    });
+  } catch {
+    throw new Error("Unable to connect to the LensRepo backend");
+  }
+
+  const data = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    throw new Error(data?.error || "Failed to analyze repository");
+  }
+
+  if (!data?.repository || !Array.isArray(data.tree)) {
+    throw new Error("The backend returned an invalid repository analysis");
+  }
+
+  return {
+    owner: data.repository.owner,
+    name: data.repository.name,
+    fullName: data.repository.fullName,
+    description: data.repository.description,
+    url: data.repository.url,
+    defaultBranch: data.repository.defaultBranch,
+    language: data.repository.language,
+    stars: data.repository.stars,
+    forks: data.repository.forks,
+    isPrivate: data.repository.isPrivate,
+    tree: data.tree,
+  };
 }
 
 export async function searchRepository(query: string): Promise<SearchResult[]> {
@@ -133,8 +166,25 @@ export async function searchRepository(query: string): Promise<SearchResult[]> {
   }).slice(0, 8);
 }
 
-export async function getRepositoryFile(path: string) {
-  return repositoryFiles.find((file) => file.path === path) ?? repositoryFiles[0];
+export async function getRepositoryFile(owner: string, repo: string, path: string, branch?: string): Promise<FileData> {
+  const params = new URLSearchParams({ owner, repo, path });
+  if (branch) params.set("branch", branch);
+
+  let response: Response;
+  try {
+    response = await fetch(`http://localhost:5000/api/github/file?${params.toString()}`);
+  } catch {
+    throw new Error("Unable to connect to the LensRepo backend");
+  }
+
+  const data = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    throw new Error(data?.error || "Failed to fetch repository file");
+  }
+
+  if (!data?.file) throw new Error("The backend returned an invalid file response");
+  return data.file;
 }
 
 export async function askLensAgent(question: string) {
