@@ -1,5 +1,11 @@
 export type FileData = { path: string; language: string; content: string };
-export type SearchResult = { path: string; line: number; snippet: string };
+export type SearchResult = {
+  path: string;
+  type: "file" | "folder";
+  matchType: "path" | "content";
+  line: number | null;
+  snippet: string;
+};
 
 export const repositoryFiles: [FileData, ...FileData[]] = [
   {
@@ -155,15 +161,32 @@ export async function analyzeRepository(url: string) {
   };
 }
 
-export async function searchRepository(query: string): Promise<SearchResult[]> {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [];
-  return repositoryFiles.flatMap((file) => {
-    const rows = file.content.split("\n");
-    const hits = rows.flatMap((line, index) => line.toLowerCase().includes(needle) ? [{ path: file.path, line: index + 1, snippet: line.trim() }] : []);
-    if (file.path.toLowerCase().includes(needle) && hits.length === 0) return [{ path: file.path, line: 1, snippet: rows[0] || file.path }];
-    return hits;
-  }).slice(0, 8);
+export async function searchRepository(query: string, owner: string, repo: string, branch: string): Promise<{ results: SearchResult[]; partial: boolean; searchedFiles: number; totalFiles: number }> {
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) return { results: [], partial: false, searchedFiles: 0, totalFiles: 0 };
+
+  const params = new URLSearchParams({ owner, repo, q: trimmedQuery, branch });
+  let response: Response;
+  try {
+    response = await fetch(`http://localhost:5000/api/github/search?${params.toString()}`);
+  } catch {
+    throw new Error("Unable to connect to the LensRepo backend");
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(data?.error || "Failed to search repository");
+  }
+  if (!Array.isArray(data?.results)) {
+    throw new Error("The backend returned an invalid search response");
+  }
+
+  return {
+    results: data.results,
+    partial: Boolean(data.partial),
+    searchedFiles: Number(data.searchedFiles) || 0,
+    totalFiles: Number(data.totalFiles) || 0
+  };
 }
 
 export async function getRepositoryFile(owner: string, repo: string, path: string, branch?: string): Promise<FileData> {

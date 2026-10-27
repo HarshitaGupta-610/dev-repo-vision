@@ -6,7 +6,6 @@ import {
   askLensAgent,
   generateReport,
   getRepositoryFile,
-  repositoryFiles,
   searchRepository,
   type FileData,
   type SearchResult
@@ -170,10 +169,47 @@ function FilePlaceholder({ children }: { children: ReactNode }) {
   return <section className="grid h-full place-items-center bg-code p-6 text-center"><p className="max-w-md text-sm leading-6 text-muted-foreground">{children}</p></section>;
 }
 
-function SearchPanel({ onOpenFile }: { onOpenFile: (path: string) => void }) {
-  const [query, setQuery] = useState("authentication"); const [results, setResults] = useState<SearchResult[]>([]);
-  useEffect(() => { const timer = window.setTimeout(() => { void searchRepository(query).then(setResults); }, 160); return () => window.clearTimeout(timer); }, [query]);
-  return <section className="h-full overflow-y-auto bg-code p-5 md:p-8"><div className="mx-auto max-w-3xl"><p className="section-label">Find in repository</p><div className="mt-4 flex items-center border border-border bg-surface focus-within:border-primary focus-within:shadow-instrument"><Search size={16} className="ml-3 text-primary" /><input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search files, symbols, or code concepts" className="w-full bg-transparent px-3 py-3 font-mono text-sm outline-none placeholder:text-muted-foreground" /></div><p className="mt-3 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">{results.length} matches across indexed files</p><div className="mt-5 border-t border-border">{results.map((result, index) => <Button key={`${result.path}-${result.line}`} variant="ghost" className="search-result h-auto w-full justify-start border-x-0 border-t-0 border-b border-border/70 px-3 py-4 text-left" onClick={() => onOpenFile(result.path)}><div className="min-w-0"><div className="flex items-center gap-2 font-mono text-xs text-primary"><FileCode2 size={14} /><span className="truncate">{result.path}</span><span className="text-muted-foreground">:{result.line}</span></div><p className="mt-2 truncate font-mono text-xs font-normal text-muted-foreground">{result.snippet}</p></div></Button>)}</div></div></section>;
+function SearchPanel({ owner, repo, branch, onOpenFile }: { owner: string; repo: string; branch: string; onOpenFile: (path: string) => void }) {
+  const [query, setQuery] = useState(""); const [results, setResults] = useState<SearchResult[]>([]); const [loading, setLoading] = useState(false); const [error, setError] = useState<string | null>(null); const [partial, setPartial] = useState(false); const [searchedFiles, setSearchedFiles] = useState(0); const [totalFiles, setTotalFiles] = useState(0); const requestId = useRef(0);
+  useEffect(() => {
+    const currentRequest = requestId.current + 1;
+    requestId.current = currentRequest;
+    const trimmedQuery = query.trim();
+    if (!trimmedQuery) {
+      setResults([]);
+      setError(null);
+      setPartial(false);
+      setSearchedFiles(0);
+      setTotalFiles(0);
+      setLoading(false);
+      return;
+    }
+
+    setResults([]);
+    setPartial(false);
+    setSearchedFiles(0);
+    setTotalFiles(0);
+    setLoading(true);
+    setError(null);
+    const timer = window.setTimeout(() => {
+      void searchRepository(trimmedQuery, owner, repo, branch).then((response) => {
+        if (requestId.current !== currentRequest) return;
+        setResults(response.results);
+        setPartial(response.partial);
+        setSearchedFiles(response.searchedFiles);
+        setTotalFiles(response.totalFiles);
+      }).catch((searchError: unknown) => {
+        if (requestId.current !== currentRequest) return;
+        setResults([]);
+        setError(searchError instanceof Error ? searchError.message : "Failed to search repository");
+      }).finally(() => {
+        if (requestId.current === currentRequest) setLoading(false);
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [branch, owner, query, repo]);
+
+  return <section className="h-full overflow-y-auto bg-code p-5 md:p-8"><div className="mx-auto max-w-3xl"><p className="section-label">Find in repository</p><div className="mt-4 flex items-center border border-border bg-surface focus-within:border-primary focus-within:shadow-instrument"><Search size={16} className="ml-3 text-primary" /><input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search files, folders, or code" className="w-full bg-transparent px-3 py-3 font-mono text-sm outline-none placeholder:text-muted-foreground" /></div>{loading ? <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.12em] text-primary">Searching repository...</p> : error ? <p className="mt-3 text-xs text-accent">{error}</p> : query.trim() ? <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">{results.length} matches{partial ? ` · searched ${searchedFiles} of ${totalFiles} files` : ""}</p> : <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">Search paths and file contents in this repository</p>}<div className="mt-5 border-t border-border">{!loading && !error && query.trim() && results.length === 0 ? <p className="py-8 text-center text-sm text-muted-foreground">No files, folders, or code matched “{query.trim()}”.</p> : results.map((result) => <Button key={`${result.matchType}-${result.path}-${result.line || 0}`} variant="ghost" className="search-result h-auto w-full justify-start border-x-0 border-t-0 border-b border-border/70 px-3 py-4 text-left" disabled={result.type === "folder"} onClick={() => onOpenFile(result.path)}><div className="min-w-0"><div className="flex items-center gap-2 font-mono text-xs text-primary">{result.type === "folder" ? <Folder size={14} /> : <FileCode2 size={14} />}<span className="truncate">{result.path}</span>{result.line !== null && <span className="text-muted-foreground">:{result.line}</span>}</div><div className="mt-1 font-mono text-[9px] uppercase tracking-[0.12em] text-muted-foreground">{result.matchType === "content" ? "Code match" : result.type === "folder" ? "Folder match" : "Path match"}</div><p className="mt-2 truncate font-mono text-xs font-normal text-muted-foreground">{result.snippet}</p></div></Button>)}</div></div></section>;
 }
 
 const reportSections = [
@@ -207,7 +243,7 @@ function Workspace({ owner, name, repoUrl, defaultBranch, repoTree, onBack }: { 
   const [view, setView] = useState<WorkspaceView>("explore"); const [selectedPath, setSelectedPath] = useState(""); const [file, setFile] = useState<FileData | null>(null); const [fileLoading, setFileLoading] = useState(false); const [fileError, setFileError] = useState<string | null>(null); const [treeOpen, setTreeOpen] = useState(false); const [agentOpen, setAgentOpen] = useState(false); const [copied, setCopied] = useState(false); const fileRequest = useRef(0);
   function openFile(path: string) { const requestId = fileRequest.current + 1; fileRequest.current = requestId; setSelectedPath(path); setView("explore"); setTreeOpen(false); setFile(null); setFileLoading(true); setFileError(null); void getRepositoryFile(owner, name, path, defaultBranch).then((next) => { if (fileRequest.current !== requestId) return; setFile(next); }).catch((error: unknown) => { if (fileRequest.current !== requestId) return; setFileError(error instanceof Error ? error.message : "Failed to fetch repository file"); }).finally(() => { if (fileRequest.current === requestId) setFileLoading(false); }); }
   async function copy() { await navigator.clipboard.writeText(file?.content || ""); setCopied(true); window.setTimeout(() => setCopied(false), 1200); }
-  const main = view === "explore" ? fileLoading ? <FilePlaceholder>Loading {selectedPath}...</FilePlaceholder> : fileError ? <FilePlaceholder>Unable to load {selectedPath}: {fileError}</FilePlaceholder> : file ? <CodeViewer file={file} onCopy={() => void copy()} repoUrl={repoUrl} branch={defaultBranch} /> : <FilePlaceholder>Select a file from the repository tree to inspect its contents.</FilePlaceholder> : view === "find" ? <SearchPanel onOpenFile={openFile} /> : <ReportPanel />;
+  const main = view === "explore" ? fileLoading ? <FilePlaceholder>Loading {selectedPath}...</FilePlaceholder> : fileError ? <FilePlaceholder>Unable to load {selectedPath}: {fileError}</FilePlaceholder> : file ? <CodeViewer file={file} onCopy={() => void copy()} repoUrl={repoUrl} branch={defaultBranch} /> : <FilePlaceholder>Select a file from the repository tree to inspect its contents.</FilePlaceholder> : view === "find" ? <SearchPanel owner={owner} repo={name} branch={defaultBranch} onOpenFile={openFile} /> : <ReportPanel />;
   const tabs: Array<{ id: WorkspaceView | "agent"; label: string; icon: ReactNode }> = [{ id: "explore", label: "Explore", icon: <FileCode2 size={15} /> }, { id: "find", label: "Find", icon: <Search size={15} /> }, { id: "report", label: "Report", icon: <FileText size={15} /> }, { id: "agent", label: "Lens Agent", icon: <PanelRightOpen size={15} /> }];
   return <main className="flex h-dvh min-h-[42rem] flex-col overflow-hidden bg-background text-foreground"><header className="grid min-h-16 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-border bg-surface px-3 sm:px-4"><div className="flex min-w-0 items-center gap-2 sm:gap-3"><Button variant="ghost" size="icon-lg" onClick={onBack} aria-label="Back to repository URL"><ArrowLeft size={18} /></Button><Brand compact onHome={onBack} /><span className="hidden h-5 w-px bg-border sm:block" /><div className="hidden min-w-0 sm:block"><p className="truncate text-sm font-medium">{name}</p><p className="truncate font-mono text-[10px] text-muted-foreground">{owner} / {name}</p></div></div><div className="flex items-center gap-2"><div className="hidden items-center gap-3 font-mono text-[11px] text-muted-foreground lg:flex"><span><i className="mr-1 inline-block size-1.5 bg-chart-2" />TypeScript</span><span>142 files</span><span className="text-primary"><Check size={12} className="inline" /> Analyzed</span></div><a href={repoUrl} target="_blank" rel="noreferrer" className="open-github"><Github size={15} /><span className="hidden sm:inline">Open on GitHub</span><ExternalLink size={13} /></a></div></header>
     <nav className="flex h-13 items-center border-b border-border bg-background px-2"><Button variant="ghost" size="icon-lg" className="md:hidden" onClick={() => setTreeOpen(true)} aria-label="Open repository tree"><Menu size={18} /></Button>{tabs.map((tab) => <Button key={tab.id} variant="ghost" className={`workspace-tab h-13 border-x-0 border-t-0 px-3 ${tab.id !== "agent" && view === tab.id ? "is-active" : ""} ${tab.id === "agent" ? "ml-auto xl:hidden" : ""}`} onClick={() => tab.id === "agent" ? setAgentOpen(true) : setView(tab.id)}>{tab.icon}<span className={tab.id === "agent" ? "hidden sm:inline" : ""}>{tab.label}</span></Button>)}</nav>
