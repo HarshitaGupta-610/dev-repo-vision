@@ -4,10 +4,12 @@ import { Button } from "@/components/ui/button";
 import {
   analyzeRepository,
   askLensAgent,
-  generateReport,
+  downloadRepositoryReport,
   getRepositoryFile,
   searchRepository,
   type FileData,
+  type AgentSource,
+  type AgentHistoryMessage,
   type SearchResult
 } from "@/lib/lensrepo-data";
 
@@ -225,31 +227,106 @@ const reportSections = [
   ["Potential Complexity Areas", "Session lifecycle, authorization boundaries, and database connection limits require careful testing."],
   ["Development Notes", "Keep route handlers thin and add integration tests around authentication middleware."],
 ];
-function ReportPanel() {
-  const [state, setState] = useState<"idle" | "generating" | "ready">("idle");
-  async function create() { setState("generating"); await generateReport(); setState("ready"); }
-  function download() { const text = reportSections.map(([h, b]) => `${h}\n${b}`).join("\n\n"); const blob = new Blob([text], { type: "text/plain" }); const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = "lensrepo-engineering-report.txt"; link.click(); URL.revokeObjectURL(link.href); }
-  return <section className="h-full overflow-y-auto bg-code p-5 md:p-8"><div className="mx-auto max-w-3xl"><div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-4 border-b border-border pb-5"><div><p className="section-label">Engineering artifact</p><h2 className="mt-2 text-xl font-semibold">Repository Report</h2><p className="mt-2 text-sm text-muted-foreground">A concise technical handoff for this codebase.</p></div>{state === "ready" ? <Button onClick={download}><Download size={15} /> Download</Button> : <Button onClick={create} disabled={state === "generating"}><FileText size={15} /> {state === "generating" ? "Generating…" : "Generate Report"}</Button>}</div>{state === "idle" ? <div className="grid min-h-[22rem] place-items-center border-b border-border"><div className="max-w-sm text-center"><TerminalSquare className="mx-auto text-muted-foreground" size={28} /><p className="mt-4 text-sm text-foreground">Generate a source-backed engineering report.</p><p className="mt-2 text-xs leading-5 text-muted-foreground">Architecture, entry points, data flow, integrations, and complexity areas will be organized for handoff.</p></div></div> : state === "generating" ? <div className="grid min-h-[22rem] place-items-center"><div className="font-mono text-xs text-primary"><span className="scan-cursor mr-2 inline-block size-2 bg-primary" /> Tracing repository systems…</div></div> : <article className="report-document py-6">{reportSections.map(([title, body], index) => <section key={title} className="grid gap-3 border-b border-border/70 py-5 sm:grid-cols-[2rem_12rem_1fr]"><span className="font-mono text-[10px] text-primary">{String(index + 1).padStart(2,"0")}</span><h3 className="text-sm font-semibold">{title}</h3><p className="whitespace-pre-line text-sm leading-6 text-muted-foreground">{body}</p></section>)}</article>}</div></section>;
+function ReportPanel({ owner, repo, branch }: { owner: string; repo: string; branch: string }) {
+  const [state, setState] = useState<"idle" | "generating" | "ready" | "error">("idle");
+  const [error, setError] = useState<string | null>(null);
+  async function create() {
+    if (state === "generating") return;
+    setState("generating");
+    setError(null);
+    try {
+      const blob = await downloadRepositoryReport({ owner, name: repo, branch });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `${repo}-lensrepo-report.pdf`;
+      link.click();
+      URL.revokeObjectURL(link.href);
+      setState("ready");
+    } catch (reportError: unknown) {
+      setError(reportError instanceof Error ? reportError.message : "Failed to generate the PDF report");
+      setState("error");
+    }
+  }
+  return <section className="h-full overflow-y-auto bg-code p-5 md:p-8"><div className="mx-auto max-w-3xl"><div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-4 border-b border-border pb-5"><div><p className="section-label">Engineering artifact</p><h2 className="mt-2 text-xl font-semibold">Repository Report</h2><p className="mt-2 text-sm text-muted-foreground">A source-backed PDF generated from the analyzed GitHub repository.</p></div><Button onClick={() => void create()} disabled={state === "generating"}><FileText size={15} /> {state === "generating" ? "Generating…" : state === "ready" ? "Generate Again" : "Generate PDF"}</Button></div>{error && <p className="mt-4 border border-accent/50 bg-accent/5 p-3 text-xs text-accent">{error}</p>}<div className="grid min-h-[22rem] place-items-center border-b border-border"><div className="max-w-sm text-center"><TerminalSquare className="mx-auto text-muted-foreground" size={28} /><p className="mt-4 text-sm text-foreground">{state === "generating" ? "Preparing your source-backed PDF…" : state === "ready" ? "PDF downloaded successfully." : "Generate a professional repository report."}</p>  <p className="mt-2 text-xs leading-5 text-muted-foreground">The report includes repository metadata, detected technologies, structure, important files, statistics, and fact-based findings. Optional Groq analysis is constrained to repository evidence.</p></div></div></div></section>;
 }
 
-function AgentPanel({ onOpenFile, onClose }: { onOpenFile: (path: string) => void; onClose?: () => void }) {
+function AgentPanel({ owner, repo, branch, onOpenFile, onClose }: { owner: string; repo: string; branch: string; onOpenFile: (path: string) => void; onClose?: () => void }) {
   const suggestions = ["Where does authentication happen?", "Explain the project architecture.", "Find the database configuration."];
-  const [input, setInput] = useState(""); const [question, setQuestion] = useState(""); const [answer, setAnswer] = useState<{ text: string; sources: string[] } | null>(null); const [loading, setLoading] = useState(false);
-  async function ask(value: string) { if (!value.trim()) return; setQuestion(value); setInput(""); setAnswer(null); setLoading(true); setAnswer(await askLensAgent(value)); setLoading(false); }
-  return <aside className="flex h-full min-w-0 flex-col bg-sidebar"><header className="grid min-h-14 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-border px-4"><div><p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-primary">Lens Agent</p><p className="mt-0.5 text-[11px] text-muted-foreground">Ask about this repository.</p></div>{onClose && <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close Lens Agent"><X size={16} /></Button>}</header><div className="min-h-0 flex-1 overflow-y-auto p-4">{!question ? <div className="space-y-2"><p className="mb-4 font-mono text-[10px] uppercase text-muted-foreground">Suggested queries</p>{suggestions.map((item) => <Button key={item} variant="ghost" className="h-auto w-full justify-between border border-border px-3 py-3 text-left text-xs font-normal" onClick={() => void ask(item)}><span>{item}</span><ChevronRight size={14} /></Button>)}</div> : <div className="space-y-5"><div><p className="mb-2 font-mono text-[9px] uppercase tracking-[0.15em] text-muted-foreground">Query</p><p className="text-sm leading-6 text-foreground">{question}</p></div>{loading ? <div className="border-l border-primary py-2 pl-3 font-mono text-xs text-primary">Inspecting indexed sources…</div> : answer && <div className="agent-answer border-l-2 border-primary pl-3"><p className="text-sm leading-6 text-foreground">{answer.text}</p><p className="mt-5 font-mono text-[9px] uppercase tracking-[0.15em] text-muted-foreground">Sources</p><div className="mt-2">{answer.sources.map((source) => <Button key={source} variant="ghost" className="h-8 w-full justify-start border-0 px-1 font-mono text-[11px] text-primary" onClick={() => onOpenFile(source)}><FileCode2 size={13} /> {source}</Button>)}</div></div>}</div>}</div><form className="border-t border-border p-3" onSubmit={(e) => { e.preventDefault(); void ask(input); }}><div className="grid grid-cols-[minmax(0,1fr)_auto] items-center border border-border bg-code focus-within:border-primary"><input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about this repository..." className="min-w-0 bg-transparent px-3 py-3 text-xs outline-none placeholder:text-muted-foreground/70" /><Button type="submit" size="icon" variant="ghost" disabled={!input.trim()} aria-label="Ask Lens Agent"><ArrowRight size={15} /></Button></div></form></aside>;
+  type AgentMessage = AgentHistoryMessage & { id: string; sources?: AgentSource[]; error?: string; pending?: boolean; retryQuestion?: string };
+  const [input, setInput] = useState("");
+  const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [sessionId, setSessionId] = useState(() => crypto.randomUUID());
+  const requestId = useRef(0);
+  const inFlight = useRef(false);
+
+  function newChat() {
+    requestId.current += 1;
+    setMessages([]);
+    setInput("");
+    setLoading(false);
+    setSessionId(crypto.randomUUID());
+  }
+
+  async function ask(value: string, retryMessage?: AgentMessage) {
+    const trimmed = value.trim();
+    if (!trimmed || loading || inFlight.current) return;
+    inFlight.current = true;
+    const currentRequest = requestId.current + 1;
+    requestId.current = currentRequest;
+    const history = messages
+      .filter((message) => !message.error && !message.pending)
+      .slice(-8)
+      .map(({ role, content }) => ({ role, content }))
+      .filter((message, index, list) => index === 0 || message.role !== list[index - 1].role || message.content !== list[index - 1].content);
+    const userMessage: AgentMessage = { id: `${currentRequest}-user`, role: "user", content: trimmed };
+    const assistantMessage: AgentMessage = { id: `${currentRequest}-assistant`, role: "assistant", content: "", pending: true, retryQuestion: trimmed };
+    setMessages((current) => retryMessage
+      ? [...current.filter((message) => message.id !== retryMessage.id), userMessage, assistantMessage]
+      : [...current, userMessage, assistantMessage]);
+    setInput("");
+    setLoading(true);
+    try {
+      const next = await askLensAgent(trimmed, owner, repo, branch, sessionId, history);
+      if (requestId.current !== currentRequest) return;
+      setMessages((current) => current.map((message) => message.id === assistantMessage.id
+        ? { ...message, content: next.text, sources: next.sources, pending: false }
+        : message));
+    } catch (askError: unknown) {
+      if (requestId.current !== currentRequest) return;
+      setMessages((current) => current.map((message) => message.id === assistantMessage.id
+        ? { ...message, pending: false, error: askError instanceof Error ? askError.message : "Lens Agent could not generate an answer" }
+        : message));
+    } finally {
+      inFlight.current = false;
+      if (requestId.current === currentRequest) setLoading(false);
+    }
+  }
+
+  return <aside className="flex h-full min-w-0 flex-col bg-sidebar">
+    <header className="grid min-h-14 grid-cols-[minmax(0,1fr)_auto_auto] items-center border-b border-border px-4">
+      <div><p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-primary">Lens Agent</p><p className="mt-0.5 text-[11px] text-muted-foreground">Ask about this repository.</p></div>
+      <Button variant="ghost" size="icon" onClick={newChat} title="New chat" aria-label="New chat"><span className="text-lg">+</span></Button>
+      {onClose && <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close Lens Agent"><X size={16} /></Button>}
+    </header>
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      {messages.length === 0 ? <div className="space-y-2"><p className="mb-4 font-mono text-[10px] uppercase text-muted-foreground">Suggested queries</p>{suggestions.map((item) => <Button key={item} variant="ghost" className="h-auto w-full justify-between border border-border px-3 py-3 text-left text-xs font-normal" disabled={loading} onClick={() => void ask(item)}><span>{item}</span><ChevronRight size={14} /></Button>)}</div> : <div className="space-y-5">{messages.map((message) => <div key={message.id} className={message.role === "user" ? "border-l border-border pl-3" : "agent-answer border-l-2 border-primary pl-3"}><p className="mb-1 font-mono text-[9px] uppercase tracking-[0.15em] text-muted-foreground">{message.role === "user" ? "You" : "Lens Agent"}</p>{message.pending ? <p className="font-mono text-xs text-primary">Inspecting repository sources…</p> : message.error ? <><p className="text-sm leading-6 text-accent">{message.error}</p>{!message.error.toLowerCase().includes("daily") && !message.error.toLowerCase().includes("quota exhausted") && <Button variant="ghost" className="mt-1 h-7 px-1 text-xs text-primary" disabled={loading} onClick={() => void ask(message.retryQuestion || message.content, message)}>Retry</Button>}</> : <><p className="whitespace-pre-wrap text-sm leading-6 text-foreground">{message.content}</p>{message.sources && message.sources.length > 0 && <div className="mt-3">{message.sources.map((source) => <Button key={`${message.id}-${source.path}-${source.line || 0}`} variant="ghost" className="h-auto min-h-8 w-full justify-start border-0 px-1 py-1 font-mono text-[11px] text-primary" onClick={() => onOpenFile(source.path)}><FileCode2 size={13} /><span className="truncate">{source.path}{source.line ? `:${source.line}` : ""}</span></Button>)}</div>}</>}</div>)}</div>}
+    </div>
+    <form className="border-t border-border p-3" onSubmit={(e) => { e.preventDefault(); void ask(input); }}><div className="grid grid-cols-[minmax(0,1fr)_auto] items-center border border-border bg-code focus-within:border-primary"><input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about this repository..." className="min-w-0 bg-transparent px-3 py-3 text-xs outline-none placeholder:text-muted-foreground/70" /><Button type="submit" size="icon" variant="ghost" disabled={!input.trim() || loading} aria-label="Ask Lens Agent"><ArrowRight size={15} /></Button></div></form>
+  </aside>;
 }
 
 function Workspace({ owner, name, repoUrl, defaultBranch, repoTree, onBack }: { owner: string; name: string; repoUrl: string; defaultBranch: string; repoTree: TreeNode[]; onBack: () => void }) {
   const [view, setView] = useState<WorkspaceView>("explore"); const [selectedPath, setSelectedPath] = useState(""); const [file, setFile] = useState<FileData | null>(null); const [fileLoading, setFileLoading] = useState(false); const [fileError, setFileError] = useState<string | null>(null); const [treeOpen, setTreeOpen] = useState(false); const [agentOpen, setAgentOpen] = useState(false); const [copied, setCopied] = useState(false); const fileRequest = useRef(0);
   function openFile(path: string) { const requestId = fileRequest.current + 1; fileRequest.current = requestId; setSelectedPath(path); setView("explore"); setTreeOpen(false); setFile(null); setFileLoading(true); setFileError(null); void getRepositoryFile(owner, name, path, defaultBranch).then((next) => { if (fileRequest.current !== requestId) return; setFile(next); }).catch((error: unknown) => { if (fileRequest.current !== requestId) return; setFileError(error instanceof Error ? error.message : "Failed to fetch repository file"); }).finally(() => { if (fileRequest.current === requestId) setFileLoading(false); }); }
   async function copy() { await navigator.clipboard.writeText(file?.content || ""); setCopied(true); window.setTimeout(() => setCopied(false), 1200); }
-  const main = view === "explore" ? fileLoading ? <FilePlaceholder>Loading {selectedPath}...</FilePlaceholder> : fileError ? <FilePlaceholder>Unable to load {selectedPath}: {fileError}</FilePlaceholder> : file ? <CodeViewer file={file} onCopy={() => void copy()} repoUrl={repoUrl} branch={defaultBranch} /> : <FilePlaceholder>Select a file from the repository tree to inspect its contents.</FilePlaceholder> : view === "find" ? <SearchPanel owner={owner} repo={name} branch={defaultBranch} onOpenFile={openFile} /> : <ReportPanel />;
+  const main = view === "explore" ? fileLoading ? <FilePlaceholder>Loading {selectedPath}...</FilePlaceholder> : fileError ? <FilePlaceholder>Unable to load {selectedPath}: {fileError}</FilePlaceholder> : file ? <CodeViewer file={file} onCopy={() => void copy()} repoUrl={repoUrl} branch={defaultBranch} /> : <FilePlaceholder>Select a file from the repository tree to inspect its contents.</FilePlaceholder> : view === "find" ? <SearchPanel owner={owner} repo={name} branch={defaultBranch} onOpenFile={openFile} /> : <ReportPanel owner={owner} repo={name} branch={defaultBranch} />;
   const tabs: Array<{ id: WorkspaceView | "agent"; label: string; icon: ReactNode }> = [{ id: "explore", label: "Explore", icon: <FileCode2 size={15} /> }, { id: "find", label: "Find", icon: <Search size={15} /> }, { id: "report", label: "Report", icon: <FileText size={15} /> }, { id: "agent", label: "Lens Agent", icon: <PanelRightOpen size={15} /> }];
   return <main className="flex h-dvh min-h-[42rem] flex-col overflow-hidden bg-background text-foreground"><header className="grid min-h-16 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-border bg-surface px-3 sm:px-4"><div className="flex min-w-0 items-center gap-2 sm:gap-3"><Button variant="ghost" size="icon-lg" onClick={onBack} aria-label="Back to repository URL"><ArrowLeft size={18} /></Button><Brand compact onHome={onBack} /><span className="hidden h-5 w-px bg-border sm:block" /><div className="hidden min-w-0 sm:block"><p className="truncate text-sm font-medium">{name}</p><p className="truncate font-mono text-[10px] text-muted-foreground">{owner} / {name}</p></div></div><div className="flex items-center gap-2"><div className="hidden items-center gap-3 font-mono text-[11px] text-muted-foreground lg:flex"><span><i className="mr-1 inline-block size-1.5 bg-chart-2" />TypeScript</span><span>142 files</span><span className="text-primary"><Check size={12} className="inline" /> Analyzed</span></div><a href={repoUrl} target="_blank" rel="noreferrer" className="open-github"><Github size={15} /><span className="hidden sm:inline">Open on GitHub</span><ExternalLink size={13} /></a></div></header>
     <nav className="flex h-13 items-center border-b border-border bg-background px-2"><Button variant="ghost" size="icon-lg" className="md:hidden" onClick={() => setTreeOpen(true)} aria-label="Open repository tree"><Menu size={18} /></Button>{tabs.map((tab) => <Button key={tab.id} variant="ghost" className={`workspace-tab h-13 border-x-0 border-t-0 px-3 ${tab.id !== "agent" && view === tab.id ? "is-active" : ""} ${tab.id === "agent" ? "ml-auto xl:hidden" : ""}`} onClick={() => tab.id === "agent" ? setAgentOpen(true) : setView(tab.id)}>{tab.icon}<span className={tab.id === "agent" ? "hidden sm:inline" : ""}>{tab.label}</span></Button>)}</nav>
-    <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[14rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_19rem]"><div className="hidden min-h-0 border-r border-border md:block"><RepoTree tree={repoTree} selected={selectedPath} onSelect={openFile} /></div><div className="min-h-0 min-w-0">{main}</div><div className="hidden min-h-0 border-l border-border xl:block"><AgentPanel onOpenFile={openFile} /></div></div>
+    <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[14rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_19rem]"><div className="hidden min-h-0 border-r border-border md:block"><RepoTree tree={repoTree} selected={selectedPath} onSelect={openFile} /></div><div className="min-h-0 min-w-0">{main}</div><div className="hidden min-h-0 border-l border-border xl:block"><AgentPanel owner={owner} repo={name} branch={defaultBranch} onOpenFile={openFile} /></div></div>
     {treeOpen && <div className="fixed inset-0 z-40 bg-overlay md:hidden" onClick={() => setTreeOpen(false)}><div className="h-full w-[82%] max-w-xs border-r border-border" onClick={(e) => e.stopPropagation()}><div className="flex h-12 items-center justify-between border-b border-border bg-sidebar px-3"><span className="text-xs font-semibold">Repository</span><Button variant="ghost" size="icon" onClick={() => setTreeOpen(false)}><X size={16} /></Button></div><RepoTree tree={repoTree} selected={selectedPath} onSelect={openFile} /></div></div>}
-    {agentOpen && <div className="fixed inset-0 z-50 xl:hidden"><AgentPanel onOpenFile={(path) => { openFile(path); setAgentOpen(false); }} onClose={() => setAgentOpen(false)} /></div>}{copied && <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 border border-primary bg-surface px-3 py-2 font-mono text-xs text-primary">File copied</div>}
+    {agentOpen && <div className="fixed inset-0 z-50 xl:hidden"><AgentPanel owner={owner} repo={name} branch={defaultBranch} onOpenFile={(path) => { openFile(path); setAgentOpen(false); }} onClose={() => setAgentOpen(false)} /></div>}{copied && <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 border border-primary bg-surface px-3 py-2 font-mono text-xs text-primary">File copied</div>}
   </main>;
 }
 

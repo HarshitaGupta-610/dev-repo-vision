@@ -6,6 +6,14 @@ export type SearchResult = {
   line: number | null;
   snippet: string;
 };
+export type AgentSource = { path: string; line: number | null; snippet: string };
+export type AgentResponse = { text: string; sources: AgentSource[] };
+export type AgentHistoryMessage = { role: "user" | "assistant"; content: string };
+export type RepositoryReportMetadata = {
+  owner: string;
+  name: string;
+  branch: string;
+};
 
 export const repositoryFiles: [FileData, ...FileData[]] = [
   {
@@ -210,15 +218,47 @@ export async function getRepositoryFile(owner: string, repo: string, path: strin
   return data.file;
 }
 
-export async function askLensAgent(question: string) {
-  await new Promise((resolve) => setTimeout(resolve, 550));
-  const q = question.toLowerCase();
-  if (q.includes("database")) return { text: "The database pool is initialized once in the data-layer connection module. Server features import this shared pool rather than creating new connections.", sources: ["src/db/connection.ts"] };
-  if (q.includes("architecture")) return { text: "The repository separates route handlers, domain authentication, middleware, service clients, and database access. Requests enter through routes, pass through validation and middleware, then call domain services.", sources: ["src/routes/auth.ts", "src/middleware/auth.ts", "src/services/api-client.ts"] };
-  return { text: "Authentication begins in the login route, validates the request, and delegates session creation to the auth module. Protected requests pass through authentication middleware before reaching application logic.", sources: ["src/routes/auth.ts", "src/auth/login.ts", "src/middleware/auth.ts"] };
+export async function askLensAgent(question: string, owner: string, repo: string, branch: string, sessionId: string, history: AgentHistoryMessage[]): Promise<AgentResponse> {
+  let response: Response;
+  try {
+    response = await fetch("http://localhost:5000/api/github/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ owner, repo, branch, question, sessionId, history })
+    });
+  } catch {
+    throw new Error("Unable to connect to the LensRepo backend");
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(data?.error || "Lens Agent could not generate an answer");
+  }
+  if (typeof data?.answer !== "string" || !Array.isArray(data.sources)) {
+    throw new Error("The backend returned an invalid Lens Agent response");
+  }
+
+  return {
+    text: data.answer,
+    sources: data.sources
+  };
 }
 
-export async function generateReport() {
-  await new Promise((resolve) => setTimeout(resolve, 700));
-  return true;
+export async function downloadRepositoryReport({ owner, name, branch }: RepositoryReportMetadata): Promise<Blob> {
+  const params = new URLSearchParams({ owner, repo: name, branch });
+  let response: Response;
+  try {
+    response = await fetch(`http://localhost:5000/api/github/report.pdf?${params.toString()}`);
+  } catch {
+    throw new Error("Unable to connect to the LensRepo backend");
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new Error(data?.error || "Failed to generate the repository PDF report");
+  }
+  const blob = await response.blob();
+  if (blob.type !== "application/pdf") {
+    throw new Error("The backend returned an invalid PDF report");
+  }
+  return blob;
 }

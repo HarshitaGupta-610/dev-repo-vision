@@ -13,7 +13,7 @@ function parseGitHubUrl(url) {
       .split("/")
       .filter(Boolean);
 
-    if (parts.length < 2) {
+    if (parts.length !== 2) {
       return null;
     }
 
