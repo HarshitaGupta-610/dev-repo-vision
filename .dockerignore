@@ -1,0 +1,16 @@
+node_modules
+server/node_modules
+.output
+.wrangler
+.git
+.github
+.env
+.env.*
+!.env.example
+server/.env
+*.log
+dist
+coverage
+.vscode
+.idea
+server/test

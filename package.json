@@ -9,7 +9,12 @@
     "build:dev": "vite build --mode development",
     "preview": "vite preview",
     "lint": "eslint .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "server": "node server/server.js",
+    "test": "npm --prefix server test",
+    "typecheck": "tsc --noEmit",
+    "start": "node server/start.js",
+    "build:node": "NITRO_PRESET=node-server vite build"
   },
   "overrides": {
     "rolldown": "1.2.1"
