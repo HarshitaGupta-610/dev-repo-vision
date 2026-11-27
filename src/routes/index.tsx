@@ -5,9 +5,17 @@ export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
       { title: "LensRepo — Explore any Repo!" },
-      { name: "description", content: "Explore, search, and understand the structure and architecture of any GitHub repository." },
+      {
+        name: "description",
+        content:
+          "Explore, search, and understand the structure and architecture of any GitHub repository.",
+      },
       { property: "og:title", content: "LensRepo — Explore any Repo!" },
-      { property: "og:description", content: "Explore, search, and understand the structure and architecture of any GitHub repository." },
+      {
+        property: "og:description",
+        content:
+          "Explore, search, and understand the structure and architecture of any GitHub repository.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
