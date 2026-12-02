@@ -56,6 +56,8 @@ type TreeNode = {
 };
 
 type GitHubTreeItem = RepositoryTreeItem;
+/** One-click demos on the landing page: well-known public repositories in different ecosystems. */
+const EXAMPLE_REPOSITORIES = ["expressjs/express", "pallets/flask", "vitejs/vite"];
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function buildRepositoryTree(items: GitHubTreeItem[]): TreeNode[] {
   const root: TreeNode[] = [];
@@ -241,6 +243,24 @@ function Landing({
                   </button>
                 </div>
               )}
+              <div
+                className="mt-3 flex flex-wrap items-center gap-2"
+                aria-label="Example repositories"
+              >
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
+                  Try
+                </span>
+                {EXAMPLE_REPOSITORIES.map((entry) => (
+                  <button
+                    key={entry}
+                    type="button"
+                    onClick={() => onAnalyze(entry)}
+                    className="example-repo border border-dashed border-border px-2.5 py-1 font-mono text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"
+                  >
+                    {entry}
+                  </button>
+                ))}
+              </div>
             </form>
           </div>
           <div className="hidden border-l border-border pl-8 lg:block">
