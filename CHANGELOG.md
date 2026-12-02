@@ -11,7 +11,8 @@
 - Language-agnostic evidence engine (JS/TS, Python, Go, Rust, Java/Kotlin, Ruby, PHP, C/C++, docs and data repos).
 - Shareable deep links (`?repo=owner/name`) and a recent-repositories list.
 - Huge-monorepo support (directory-by-directory tree rebuild) and branch names containing `/`.
-- Backend test suite (45 tests) with an in-memory GitHub/Groq fake.
+- Backend test suite (45 tests, in-memory GitHub/Groq fake) and frontend unit tests (25, Vitest).
+- One-click example repositories on the landing page; README with screenshots, architecture diagram and API reference; MIT license.
 
 ### Fixed
 - Lens Agent failed by default: `llama-3.3-70b-versatile` was retired by Groq (2026-08-16). Model fallback, reasoning-model

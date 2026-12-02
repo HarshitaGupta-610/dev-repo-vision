@@ -30,7 +30,7 @@ jobs:
         run: npm run lint
       - name: Typecheck
         run: npm run typecheck
-      - name: Backend tests
+      - name: Backend and frontend tests
         run: npm test
       - name: Build (Node server preset)
         run: NITRO_PRESET=node-server npm run build
