@@ -230,3 +230,47 @@ export function forgetRecentRepositories(): void {
     // ignore
   }
 }
+
+export type HealthCheck = {
+  id: string;
+  label: string;
+  weight: number;
+  passed: boolean;
+  hint: string;
+};
+export type RepositoryInsights = {
+  repository: {
+    fullName: string;
+    description: string | null;
+    branch: string;
+    stars: number;
+    forks: number;
+    license: string | null;
+    archived: boolean;
+    pushedAt: string | null;
+    topics: string[];
+  };
+  repositoryType: string;
+  truncated: boolean;
+  stats: RepositoryStats | null;
+  health: { score: number; grade: string; checks: HealthCheck[]; note: string };
+  composition: { counts: Record<string, number>; total: number; testToSourceRatio: number | null };
+  largestFiles: { path: string; size: number }[];
+  technologies: { name: string; source: string; category: string; confirmed: boolean }[];
+  howToRun: { commands: string[][]; scripts: Record<string, string>; entryPoints: string[] };
+  features: { title: string; status: string }[];
+  summary: string;
+};
+
+export async function fetchRepositoryInsights(
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<RepositoryInsights> {
+  const params = new URLSearchParams({ owner, repo, branch });
+  const response = await apiFetch(`/api/github/insights?${params.toString()}`);
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error || "Failed to compute repository insights");
+  if (!data?.insights?.health) throw new Error("The backend returned invalid insights");
+  return data.insights as RepositoryInsights;
+}

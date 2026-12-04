@@ -6,6 +6,7 @@ import {
   isLikelyGitHubRepository,
   rememberRepository,
   askLensAgent,
+  fetchRepositoryInsights,
 } from "./lensrepo-data";
 
 describe("isLikelyGitHubRepository", () => {
@@ -140,5 +141,30 @@ describe("backend calls", () => {
       question: "How?",
       sessionId: "session-12345",
     });
+  });
+
+  it("loads repository insights and rejects malformed or failed responses", async () => {
+    const insights = {
+      health: { score: 70, grade: "B", checks: [], note: "" },
+      repository: { fullName: "o/r" },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ success: true, insights }), { status: 200 })),
+    );
+    expect((await fetchRepositoryInsights("o", "r", "main")).health.score).toBe(70);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ success: true }), { status: 200 })),
+    );
+    await expect(fetchRepositoryInsights("o", "r", "main")).rejects.toThrow(/invalid insights/i);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: "Repository not found" }), { status: 404 }),
+      ),
+    );
+    await expect(fetchRepositoryInsights("o", "r", "main")).rejects.toThrow("Repository not found");
   });
 });

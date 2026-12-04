@@ -26,6 +26,7 @@ import {
   ArrowLeft,
   ArrowRight,
   TerminalSquare,
+  Activity,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,6 +36,8 @@ import {
   getRepositoryFile,
   searchRepository,
   isLikelyGitHubRepository,
+  fetchRepositoryInsights,
+  type RepositoryInsights,
   getRecentRepositories,
   rememberRepository,
   forgetRecentRepositories,
@@ -47,7 +50,7 @@ import {
 } from "@/lib/lensrepo-data";
 
 type Stage = "landing" | "analyzing" | "workspace";
-type WorkspaceView = "explore" | "find" | "report";
+type WorkspaceView = "explore" | "find" | "insights" | "report";
 type TreeNode = {
   name: string;
   type: "folder" | "file";
@@ -768,6 +771,300 @@ function SearchPanel({
   );
 }
 
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+const COMPOSITION_LABELS: Record<string, string> = {
+  source: "Source code",
+  tests: "Tests",
+  docs: "Documentation",
+  config: "Configuration",
+  assets: "Assets",
+  data: "Data",
+  other: "Other",
+};
+const COMPOSITION_COLORS = [
+  "bg-primary",
+  "bg-chart-2",
+  "bg-accent",
+  "bg-chart-4",
+  "bg-chart-5",
+  "bg-chart-1",
+  "bg-muted-foreground",
+];
+
+function InsightsPanel({
+  owner,
+  repo,
+  branch,
+  onOpenFile,
+}: {
+  owner: string;
+  repo: string;
+  branch: string;
+  onOpenFile: (path: string) => void;
+}) {
+  const [insights, setInsights] = useState<RepositoryInsights | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    setInsights(null);
+    setError(null);
+    fetchRepositoryInsights(owner, repo, branch)
+      .then((result) => active && setInsights(result))
+      .catch(
+        (reason: unknown) =>
+          active &&
+          setError(reason instanceof Error ? reason.message : "Failed to compute insights"),
+      );
+    return () => {
+      active = false;
+    };
+  }, [owner, repo, branch, attempt]);
+
+  if (error) {
+    return (
+      <section className="insights-panel flex h-full flex-col items-center justify-center gap-3 bg-code p-8 text-center">
+        <p className="max-w-md text-sm text-muted-foreground" role="alert">
+          {error}
+        </p>
+        <Button variant="outline" onClick={() => setAttempt((value) => value + 1)}>
+          Try again
+        </Button>
+      </section>
+    );
+  }
+  if (!insights) {
+    return (
+      <section className="insights-panel flex h-full items-center justify-center bg-code p-8">
+        <p className="font-mono text-xs uppercase tracking-[0.12em] text-muted-foreground">
+          Analyzing repository health...
+        </p>
+      </section>
+    );
+  }
+
+  const { health, composition } = insights;
+  const compositionEntries = Object.entries(composition.counts).filter(([, count]) => count > 0);
+  const languageTotal =
+    (insights.stats?.languages ?? []).reduce((sum, entry) => sum + entry.count, 0) || 1;
+  const scoreColor =
+    health.score >= 70 ? "text-primary" : health.score >= 50 ? "text-accent" : "text-destructive";
+
+  return (
+    <section className="insights-panel h-full overflow-y-auto bg-code p-5 md:p-8">
+      <div className="mx-auto max-w-4xl space-y-8">
+        <div className="border-b border-border pb-5">
+          <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-primary">
+            Repository insights
+          </p>
+          <h2 className="mt-2 text-2xl font-semibold">{insights.repository.fullName}</h2>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
+            {insights.summary.slice(0, 280)}
+          </p>
+          <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 font-mono text-xs text-muted-foreground">
+            <span>{insights.repositoryType}</span>
+            <span>{insights.repository.stars.toLocaleString()} stars</span>
+            <span>{insights.repository.forks.toLocaleString()} forks</span>
+            {insights.repository.license && <span>{insights.repository.license}</span>}
+            {insights.repository.pushedAt && (
+              <span>pushed {new Date(insights.repository.pushedAt).toLocaleDateString()}</span>
+            )}
+            {insights.repository.archived && <span className="text-accent">archived</span>}
+          </div>
+        </div>
+
+        <div className="grid gap-6 md:grid-cols-[14rem_minmax(0,1fr)]">
+          <div
+            className="border border-border bg-surface p-5 text-center"
+            data-testid="health-score"
+          >
+            <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
+              Project health
+            </p>
+            <p className={`mt-3 text-6xl font-semibold ${scoreColor}`}>{health.score}</p>
+            <p className="mt-1 font-mono text-xs text-muted-foreground">
+              out of 100 - grade {health.grade}
+            </p>
+            <p className="mt-4 text-[11px] leading-5 text-muted-foreground">{health.note}</p>
+          </div>
+          <ul className="grid gap-x-6 gap-y-2 sm:grid-cols-2" aria-label="Health checklist">
+            {health.checks.map((check) => (
+              <li
+                key={check.id}
+                className="flex items-start gap-2 text-sm"
+                title={check.passed ? undefined : check.hint}
+              >
+                {check.passed ? (
+                  <Check size={15} className="mt-0.5 shrink-0 text-primary" aria-label="present" />
+                ) : (
+                  <X
+                    size={15}
+                    className="mt-0.5 shrink-0 text-muted-foreground"
+                    aria-label="missing"
+                  />
+                )}
+                <span className={check.passed ? "" : "text-muted-foreground"}>
+                  {check.label}
+                  {!check.passed && (
+                    <span className="block text-[11px] leading-4 text-muted-foreground/80">
+                      {check.hint}
+                    </span>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        <div>
+          <h3 className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
+            Composition ({composition.total.toLocaleString()} files)
+          </h3>
+          <div
+            className="mt-3 flex h-3 w-full overflow-hidden border border-border"
+            role="img"
+            aria-label="File composition"
+          >
+            {compositionEntries.map(([key, count], index) => (
+              <div
+                key={key}
+                className={COMPOSITION_COLORS[index % COMPOSITION_COLORS.length]}
+                style={{ width: `${(count / composition.total) * 100}%` }}
+                title={`${COMPOSITION_LABELS[key] ?? key}: ${count}`}
+              />
+            ))}
+          </div>
+          <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
+            {compositionEntries.map(([key, count], index) => (
+              <li key={key} className="flex items-center gap-1.5">
+                <i
+                  className={`inline-block size-2 ${COMPOSITION_COLORS[index % COMPOSITION_COLORS.length]}`}
+                />
+                {COMPOSITION_LABELS[key] ?? key} {count.toLocaleString()}
+              </li>
+            ))}
+          </ul>
+          {composition.testToSourceRatio !== null && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Test files per source file: {composition.testToSourceRatio}
+            </p>
+          )}
+        </div>
+
+        {(insights.stats?.languages.length ?? 0) > 0 && (
+          <div>
+            <h3 className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
+              Languages
+            </h3>
+            <ul className="mt-3 space-y-2">
+              {insights.stats!.languages.slice(0, 6).map((language) => (
+                <li
+                  key={language.name}
+                  className="grid grid-cols-[7rem_minmax(0,1fr)_3rem] items-center gap-3 text-xs"
+                >
+                  <span>{language.name}</span>
+                  <span className="h-2 bg-surface">
+                    <span
+                      className="block h-full bg-primary"
+                      style={{ width: `${(language.count / languageTotal) * 100}%` }}
+                    />
+                  </span>
+                  <span className="text-right text-muted-foreground">
+                    {Math.round((language.count / languageTotal) * 100)}%
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {insights.technologies.length > 0 && (
+          <div>
+            <h3 className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
+              Tech stack
+            </h3>
+            <ul className="mt-3 flex flex-wrap gap-2">
+              {insights.technologies.map((tech) => (
+                <li
+                  key={tech.name}
+                  title={tech.source}
+                  className={`border px-2.5 py-1 font-mono text-xs ${tech.confirmed ? "border-primary/60 text-foreground" : "border-dashed border-border text-muted-foreground"}`}
+                >
+                  {tech.name}
+                </li>
+              ))}
+            </ul>
+            <p className="mt-2 text-[11px] text-muted-foreground">
+              Solid outline: confirmed in source. Dashed: declared as a dependency only.
+            </p>
+          </div>
+        )}
+
+        {(insights.howToRun.commands.length > 0 ||
+          Object.keys(insights.howToRun.scripts).length > 0) && (
+          <div>
+            <h3 className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
+              How to run
+            </h3>
+            {insights.howToRun.commands.slice(0, 2).map((block, index) => (
+              <pre
+                key={index}
+                className="mt-3 overflow-x-auto border border-border bg-surface p-3 font-mono text-xs"
+              >
+                {block.join("\n")}
+              </pre>
+            ))}
+            {Object.entries(insights.howToRun.scripts).length > 0 && (
+              <ul className="mt-3 space-y-1 font-mono text-xs text-muted-foreground">
+                {Object.entries(insights.howToRun.scripts)
+                  .slice(0, 6)
+                  .map(([name, command]) => (
+                    <li key={name}>
+                      <span className="text-foreground">{name}</span> - {command}
+                    </li>
+                  ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {insights.largestFiles.length > 0 && (
+          <div>
+            <h3 className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
+              Largest files
+            </h3>
+            <ul className="mt-3 divide-y divide-border border border-border">
+              {insights.largestFiles.map((file) => (
+                <li key={file.path}>
+                  <button
+                    type="button"
+                    onClick={() => onOpenFile(file.path)}
+                    className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left font-mono text-xs transition-colors hover:bg-surface"
+                  >
+                    <span className="truncate">{file.path}</span>
+                    <span className="shrink-0 text-muted-foreground">{formatBytes(file.size)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {insights.truncated && (
+          <p className="text-xs text-accent">
+            GitHub truncated this very large repository's file listing; figures are lower bounds.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function ReportPanel({ owner, repo, branch }: { owner: string; repo: string; branch: string }) {
   const [state, setState] = useState<"idle" | "generating" | "ready" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
@@ -1169,12 +1466,15 @@ function Workspace({
       )
     ) : view === "find" ? (
       <SearchPanel owner={owner} repo={name} branch={defaultBranch} onOpenFile={openFile} />
+    ) : view === "insights" ? (
+      <InsightsPanel owner={owner} repo={name} branch={defaultBranch} onOpenFile={openFile} />
     ) : (
       <ReportPanel owner={owner} repo={name} branch={defaultBranch} />
     );
   const tabs: Array<{ id: WorkspaceView | "agent"; label: string; icon: ReactNode }> = [
     { id: "explore", label: "Explore", icon: <FileCode2 size={15} /> },
     { id: "find", label: "Find", icon: <Search size={15} /> },
+    { id: "insights", label: "Insights", icon: <Activity size={15} /> },
     { id: "report", label: "Report", icon: <FileText size={15} /> },
     { id: "agent", label: "Lens Agent", icon: <PanelRightOpen size={15} /> },
   ];
