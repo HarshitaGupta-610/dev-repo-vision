@@ -2,7 +2,7 @@
 # LensRepo - single image: Express API + server-rendered frontend behind one port.
 
 # ---- 1. Build the frontend as a plain Node server (the default build targets Cloudflare Workers) ----
-FROM node:22-alpine AS web-build
+FROM node:26-alpine AS web-build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --legacy-peer-deps --no-audit --no-fund
@@ -14,13 +14,13 @@ ENV NITRO_PRESET=node-server \
 RUN npm run build
 
 # ---- 2. Production dependencies for the API only ----
-FROM node:22-alpine AS api-deps
+FROM node:26-alpine AS api-deps
 WORKDIR /app/server
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 # ---- 3. Runtime image ----
-FROM node:22-alpine AS runtime
+FROM node:26-alpine AS runtime
 ENV NODE_ENV=production \
     PORT=5000
 WORKDIR /app
