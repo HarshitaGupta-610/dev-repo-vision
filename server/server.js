@@ -22,6 +22,8 @@ const {
   getRepositoryReportData,
 } = require("./services/github.service");
 const { generatePdfReport } = require("./services/pdf-report.service");
+const { buildInsights } = require("./services/insights.service");
+const { buildRetrievalAnswer, canDegrade } = require("./services/retrieval-answer.service");
 const { askGroq, GroqError } = require("./services/lens-groq.service");
 const { safeProviderMessage } = require("./services/groq-client.service");
 
@@ -301,6 +303,29 @@ async function handleRepositoryFile(req, res) {
 app.get("/api/github/file", handleRepositoryFile);
 app.post("/api/github/file", handleRepositoryFile);
 
+app.get(
+  "/api/github/insights",
+  concurrencyGate(config.concurrency.report, "insights"),
+  async (req, res) => {
+    const { owner, repo, branch } = req.query;
+    if (
+      typeof owner !== "string" ||
+      typeof repo !== "string" ||
+      (branch !== undefined && typeof branch !== "string")
+    ) {
+      return res.status(400).json({ success: false, error: "Owner and repository are required" });
+    }
+    try {
+      return res.json({
+        success: true,
+        insights: await buildInsights(owner, repo, branch || undefined),
+      });
+    } catch (error) {
+      return sendError(res, error, "Failed to compute repository insights", "Insights");
+    }
+  },
+);
+
 app.get("/api/github/search", async (req, res) => {
   const { owner, repo, q, branch } = req.query;
 
@@ -408,7 +433,25 @@ app.post(
             };
           }
 
-          const result = await askGroq(question, context, limitedHistory);
+          let result;
+          let mode = "ai";
+          try {
+            if (!process.env.GROQ_API_KEY) {
+              const missing = new GroqError("Groq API key is not configured", {
+                code: "MISSING_API_KEY",
+              });
+              throw missing;
+            }
+            result = await askGroq(question, context, limitedHistory);
+          } catch (error) {
+            // The model is unavailable: answer from retrieval alone rather than failing the request.
+            if (!canDegrade(error)) throw error;
+            logger.warn("Lens Agent degraded to retrieval-only answer", {
+              code: error.code,
+              id: req.id,
+            });
+            return { success: true, ...buildRetrievalAnswer(question, context, error.code) };
+          }
           const contextByPath = new Map(context.files.map((file) => [file.path, file]));
           const seen = new Set();
           const validatedSources = [];
@@ -442,7 +485,7 @@ app.post(
             });
           }
 
-          return { success: true, answer: result.answer, sources: validatedSources };
+          return { success: true, answer: result.answer, sources: validatedSources, mode };
         })();
         pendingLensRequests.set(requestKey, { fingerprint: requestFingerprint, promise: request });
       }

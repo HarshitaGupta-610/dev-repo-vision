@@ -1,6 +1,7 @@
 const PDFDocument = require("pdfkit");
 const { analyzePdfEvidence } = require("./groq.service");
 const evidenceApi = require("./report-evidence.service");
+const { computeHealth } = require("./insights.service");
 
 const {
   cleanReadmeMarkdown,
@@ -788,6 +789,30 @@ async function generatePdfReport(data) {
       ],
       { size: 9.5 },
     );
+
+    // Project health: derived from standard project files in the tree
+    {
+      const health = computeHealth(tree);
+      heading(doc, `Project health: ${health.score}/100 (grade ${health.grade})`, 11);
+      const present = health.checks.filter((check) => check.passed).map((check) => check.label);
+      const missing = health.checks.filter((check) => !check.passed);
+      bullets(
+        doc,
+        [
+          `Present: ${present.length ? present.join(", ") : "none of the standard project files"}.`,
+          ...(missing.length
+            ? [
+                `Missing: ${missing
+                  .slice(0, cap(6))
+                  .map((check) => check.label)
+                  .join(", ")}${missing.length > cap(6) ? ", ..." : ""}.`,
+              ]
+            : []),
+          health.note,
+        ],
+        { size: 9.5 },
+      );
+    }
 
     // 7. Features
     reportPage(

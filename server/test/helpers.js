@@ -15,6 +15,19 @@ function install({ repos = {}, groq = null } = {}) {
         headers: { "content-type": "application/json", ...headers },
       });
 
+    if (
+      u.pathname.endsWith("/models") &&
+      (u.hostname === "api.groq.com" || u.pathname.includes("/openai/"))
+    ) {
+      return json(200, {
+        data: (global.__groqModels || ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]).map((id) => ({
+          id,
+        })),
+      });
+    }
+    if (u.hostname === "api.github.com" && u.pathname === "/rate_limit") {
+      return json(200, { resources: { core: { limit: 5000, remaining: 4999 } } });
+    }
     if (u.hostname === "api.groq.com" || u.pathname.endsWith("/chat/completions")) {
       const body = JSON.parse(options.body);
       calls.groq.push({ body, auth: options.headers?.Authorization });

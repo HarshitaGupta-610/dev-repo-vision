@@ -39,6 +39,7 @@ const FIXTURE = {
 };
 
 test.afterEach(() => {
+  require("../services/insights.service").clearInsightsCache();
   restore();
   github.clearCaches();
 });
@@ -500,7 +501,7 @@ test("API: Lens Agent answers with validated sources and never exposes the API k
   });
 });
 
-test("API: Lens Agent explains configuration failures instead of a generic 500", async () => {
+test("API: Lens Agent degrades to a retrieval-only answer when the key is invalid, instead of failing", async () => {
   install({
     repos: { "o/r": makeRepo(FIXTURE) },
     groq: () => groqErr(401, "Invalid API Key", "invalid_api_key"),
@@ -513,8 +514,132 @@ test("API: Lens Agent explains configuration failures instead of a generic 500",
       sessionId: "session-12345",
       history: [],
     });
-    assert.equal(res.status, 503);
-    assert.match((await res.json()).error, /Invalid API configuration/);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.mode, "retrieval");
+    assert.match(body.answer, /rejected/);
+    assert.ok(body.sources.length > 0 && body.sources.every((s) => s.path));
+    assert.ok(!JSON.stringify(body).includes("test-key"));
+  });
+});
+
+test("API: Lens Agent without any Groq key still answers from retrieval, and rate limits remain real errors", async () => {
+  const saved = process.env.GROQ_API_KEY;
+  delete process.env.GROQ_API_KEY;
+  try {
+    install({ repos: { "o/r": makeRepo(FIXTURE) } });
+    await withServer(async (base) => {
+      const res = await post(base, "/api/github/ask", {
+        owner: "o",
+        repo: "r",
+        question: "Where are items listed?",
+        sessionId: "session-67890",
+        history: [],
+      });
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(body.mode, "retrieval");
+      assert.match(body.answer, /GROQ_API_KEY/);
+      assert.match(body.answer, /src\/routes\/items\.js/);
+    });
+  } finally {
+    process.env.GROQ_API_KEY = saved;
+  }
+  install({
+    repos: { "o/r": makeRepo(FIXTURE) },
+    groq: () => groqErr(429, "Rate limit reached", "rate_limit_exceeded"),
+  });
+  await withServer(async (base) => {
+    const res = await post(base, "/api/github/ask", {
+      owner: "o",
+      repo: "r",
+      question: "How are items listed?",
+      sessionId: "session-24680",
+      history: [],
+    });
+    assert.equal(res.status, 429);
+  });
+});
+
+/* ---------------------------------------------------------------- Insights */
+test("health score: checks are weighted to 100, graded, and ignore vendored files", () => {
+  const {
+    computeHealth,
+    HEALTH_CHECKS,
+    computeComposition,
+    largestFiles,
+  } = require("../services/insights.service");
+  assert.equal(
+    HEALTH_CHECKS.reduce((sum, check) => sum + check.weight, 0),
+    100,
+  );
+  const bare = computeHealth([{ path: "main.py", type: "blob" }]);
+  assert.equal(bare.score, 0);
+  assert.equal(bare.grade, "E");
+  const full = computeHealth(
+    [
+      "README.md",
+      "LICENSE",
+      "CONTRIBUTING.md",
+      "SECURITY.md",
+      "CHANGELOG.md",
+      ".gitignore",
+      ".editorconfig",
+      "Dockerfile",
+      "tsconfig.json",
+      "package-lock.json",
+      "docs/guide.md",
+      "tests/a.test.js",
+      "src/a.js",
+      ".github/workflows/ci.yml",
+    ].map((path) => ({ path, type: "blob" })),
+  );
+  assert.equal(full.score, 100);
+  assert.equal(full.grade, "A");
+  const vendored = computeHealth([
+    { path: "node_modules/pkg/README.md", type: "blob" },
+    { path: "node_modules/pkg/LICENSE", type: "blob" },
+  ]);
+  assert.equal(vendored.score, 0, "vendored files must not count");
+  assert.ok(computeHealth([{ path: "a.py", type: "blob" }]).checks.every((check) => check.hint));
+  const tree = [
+    { path: "src/a.js", type: "blob", size: 10 },
+    { path: "test/a.test.js", type: "blob", size: 30 },
+    { path: "README.md", type: "blob", size: 99 },
+    { path: "logo.png", type: "blob", size: 500 },
+    { path: "node_modules/x.js", type: "blob", size: 9999 },
+  ];
+  const composition = computeComposition(tree);
+  assert.deepEqual(
+    [
+      composition.counts.source,
+      composition.counts.tests,
+      composition.counts.docs,
+      composition.counts.assets,
+    ],
+    [1, 1, 1, 1],
+  );
+  assert.equal(composition.testToSourceRatio, 1);
+  assert.deepEqual(
+    largestFiles(tree, 2).map((file) => file.path),
+    ["logo.png", "README.md"],
+  );
+});
+
+test("API: insights returns health, composition, technologies and how-to-run for any repository", async () => {
+  install({ repos: { "o/r": makeRepo(FIXTURE) } });
+  await withServer(async (base) => {
+    const res = await nodeFetch(`${base}/api/github/insights?owner=o&repo=r`);
+    assert.equal(res.status, 200);
+    const { insights } = await res.json();
+    assert.equal(insights.repository.fullName, "o/r");
+    assert.ok(insights.health.score >= 0 && insights.health.score <= 100);
+    assert.ok(insights.health.checks.find((check) => check.id === "readme").passed);
+    assert.ok(insights.technologies.some((tech) => tech.name === "Express"));
+    assert.ok(insights.composition.total > 0);
+    assert.ok(Array.isArray(insights.largestFiles));
+    assert.equal((await nodeFetch(`${base}/api/github/insights?owner=o`)).status, 400);
+    assert.equal((await nodeFetch(`${base}/api/github/insights?owner=o&repo=ghost`)).status, 404);
   });
 });
 
@@ -710,4 +835,42 @@ test("private or missing repositories explain the GITHUB_TOKEN requirement", asy
     assert.equal(res.status, 404);
     assert.match((await res.json()).error, /GITHUB_TOKEN/);
   });
+});
+
+/* ---------------------------------------------------------------- doctor */
+test("doctor verifies GitHub, Groq key/models and the Lens Agent end to end, with fixes for failures", async () => {
+  const { runDoctor } = require("../scripts/doctor");
+  install({
+    repos: {
+      "octocat/Hello-World": makeRepo({
+        "README.md": "# Hello World\\n\\nA tiny greeting project used to demonstrate GitHub.\\n",
+        "hello.py": "print('hello')\\n",
+      }),
+    },
+    groq: () =>
+      groqOk(
+        JSON.stringify({
+          answer: "It prints a greeting.",
+          sources: [{ path: "hello.py", line: 1 }],
+          ok: true,
+        }),
+      ),
+  });
+  const lines = [];
+  const good = await runDoctor({ log: (line) => lines.push(line) });
+  assert.equal(good.ok, true, lines.join("\\n"));
+  assert.ok(lines.some((line) => /Lens Agent end-to-end/.test(line) && /PASS/.test(line)));
+  assert.ok(lines.some((line) => /Groq models.*openai\/gpt-oss-120b/.test(line)));
+
+  // Retired/unknown model configuration is reported as a failure with an actionable fix.
+  global.__groqModels = ["some-other-model"];
+  try {
+    const bad = [];
+    const result = await runDoctor({ log: (line) => bad.push(line) });
+    assert.equal(result.ok, false);
+    assert.ok(bad.some((line) => /FAIL\] Groq models/.test(line)));
+    assert.ok(bad.some((line) => /fix: Set GROQ_LENS_MODEL/.test(line)));
+  } finally {
+    delete global.__groqModels;
+  }
 });
