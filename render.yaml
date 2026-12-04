@@ -3,7 +3,7 @@ services:
   - type: web
     name: lensrepo
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
