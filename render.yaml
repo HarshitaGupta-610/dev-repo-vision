@@ -1,0 +1,17 @@
+# Render blueprint: https://render.com/docs/blueprint-spec  (New + > Blueprint, point at this repository)
+services:
+  - type: web
+    name: lensrepo
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GROQ_API_KEY
+        sync: false # set in the Render dashboard; never commit it
+      - key: GITHUB_TOKEN
+        sync: false # strongly recommended: raises the GitHub limit from 60 to 5,000 requests/hour
+      - key: TRUST_PROXY
+        value: "1"

@@ -7,11 +7,16 @@ export const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "border-primary bg-primary text-primary-foreground hover:border-highlight hover:bg-highlight",
-        primary: "border-primary bg-primary text-primary-foreground hover:border-highlight hover:bg-highlight",
-        accent: "border-accent bg-accent text-accent-foreground hover:border-accent/80 hover:bg-accent/85",
-        outline: "border-border bg-transparent text-foreground hover:border-primary hover:text-primary",
-        ghost: "border-transparent bg-transparent text-muted-foreground hover:bg-secondary hover:text-foreground",
+        default:
+          "border-primary bg-primary text-primary-foreground hover:border-highlight hover:bg-highlight",
+        primary:
+          "border-primary bg-primary text-primary-foreground hover:border-highlight hover:bg-highlight",
+        accent:
+          "border-accent bg-accent text-accent-foreground hover:border-accent/80 hover:bg-accent/85",
+        outline:
+          "border-border bg-transparent text-foreground hover:border-primary hover:text-primary",
+        ghost:
+          "border-transparent bg-transparent text-muted-foreground hover:bg-secondary hover:text-foreground",
         link: "border-transparent bg-transparent text-primary underline-offset-4 hover:underline",
         destructive: "border-destructive bg-destructive text-destructive-foreground",
         secondary: "border-secondary bg-secondary text-secondary-foreground",
@@ -30,15 +35,12 @@ export const buttonVariants = cva(
   },
 );
 
-export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & VariantProps<typeof buttonVariants>;
+export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> &
+  VariantProps<typeof buttonVariants>;
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant = "default", size = "default", ...props }, ref) => (
-    <button
-      ref={ref}
-      className={cn(buttonVariants({ variant, size }), className)}
-      {...props}
-    />
+    <button ref={ref} className={cn(buttonVariants({ variant, size }), className)} {...props} />
   ),
 );
 Button.displayName = "Button";

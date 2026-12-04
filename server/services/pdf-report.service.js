@@ -1,5 +1,19 @@
 const PDFDocument = require("pdfkit");
 const { analyzePdfEvidence } = require("./groq.service");
+const evidenceApi = require("./report-evidence.service");
+const { computeHealth } = require("./insights.service");
+
+const {
+  cleanReadmeMarkdown,
+  classifyFileRole,
+  extractSourceSignals,
+  extractProjectEvidence,
+  classifyRepositoryType,
+  detectTechnologies,
+  constrainAnalysisToEvidence,
+  buildDeterministicAnalysis,
+  safeText,
+} = evidenceApi;
 
 const COLORS = {
   navy: "#0b1220",
@@ -7,163 +21,97 @@ const COLORS = {
   ink: "#e8f4ff",
   muted: "#b6cbe0",
   line: "#41627e",
-  soft: "#153451"
+  soft: "#153451",
+  head: "#163d5d",
 };
+const STATUS_COLORS = {
+  IMPLEMENTED: "#5eead4",
+  "PARTIALLY IMPLEMENTED": "#fbbf24",
+  "PLANNED / DOCUMENTED ONLY": "#93c5fd",
+  UNVERIFIED: "#cbd5e1",
+};
+const LEFT = 52;
+const WIDTH = 490;
+const FOOTER_RESERVE = 30;
 
 const LANGUAGE_EXTENSIONS = {
   js: "JavaScript",
   jsx: "JavaScript",
+  mjs: "JavaScript",
+  cjs: "JavaScript",
   ts: "TypeScript",
   tsx: "TypeScript",
   py: "Python",
   java: "Java",
+  kt: "Kotlin",
   go: "Go",
   rs: "Rust",
   rb: "Ruby",
   php: "PHP",
   c: "C",
   cpp: "C++",
+  cc: "C++",
   h: "C/C++",
+  hpp: "C++",
+  cs: "C#",
+  swift: "Swift",
+  scala: "Scala",
+  dart: "Dart",
+  sh: "Shell",
   css: "CSS",
   scss: "SCSS",
   html: "HTML",
   vue: "Vue",
-  svelte: "Svelte"
+  svelte: "Svelte",
+  sql: "SQL",
 };
-const DOCUMENTATION_EXTENSIONS = new Set(["md", "mdx", "txt", "rst"]);
 
-function safeText(value, fallback = "Not available") {
-  return typeof value === "string" && value.trim() ? value.trim() : fallback;
+/** PDFKit's built-in fonts only cover Latin-1/WinAnsi; map common punctuation and drop what cannot be drawn. */
+function pdfSafe(value) {
+  return String(value ?? "")
+    .replace(/[\u2018\u2019\u201A]/g, "'")
+    .replace(/[\u201C\u201D\u201E]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\u2026/g, "...")
+    .replace(/[\u2192\u21D2]/g, "->")
+    .replace(/[\u2190]/g, "<-")
+    .replace(/[\u00A0\u2007\u202F]/g, " ")
+    .replace(/[\u2022\u25CF\u25AA]/g, "*")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[\uD800-\uDFFF]/g, "")
+    .replace(/[^\n\t\u0020-\u007E\u00A1-\u00FF]/g, "?")
+    .replace(/\?{3,}/g, "?");
 }
 
 function shortPath(path, max = 92) {
-  if (path.length <= max) return path;
-  return `${path.slice(0, max - 3)}...`;
+  const text = pdfSafe(path);
+  return text.length <= max ? text : `${text.slice(0, max - 3)}...`;
 }
 
 function formatDate(value) {
   if (!value) return "Not available";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "Not available" : date.toLocaleDateString("en-US", {
-    year: "numeric",
-    month: "long",
-    day: "numeric"
-  });
+  return Number.isNaN(date.getTime())
+    ? "Not available"
+    : date.toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
 }
 
 function collectLanguages(tree) {
   const counts = new Map();
   for (const item of tree) {
     if (item.type !== "blob") continue;
-    const extension = item.path.split(".").pop().toLowerCase();
-    const language = LANGUAGE_EXTENSIONS[extension];
+    const language = LANGUAGE_EXTENSIONS[item.path.split(".").pop().toLowerCase()];
     if (language) counts.set(language, (counts.get(language) || 0) + 1);
   }
   return [...counts.entries()].sort((left, right) => right[1] - left[1]);
 }
 
-function detectTechnologies(files, tree) {
-  const confirmed = new Map();
-  const inferred = new Map();
-  const add = (collection, name, source) => {
-    if (!collection.has(name)) collection.set(name, source);
-  };
-  const confirm = (name, source) => {
-    inferred.delete(name);
-    add(confirmed, name, source);
-  };
-  const fileNames = new Set(tree.map((item) => item.path.split("/").pop().toLowerCase()));
-  const packageFile = files.find((file) => file.path.split("/").pop().toLowerCase() === "package.json");
-  if (packageFile) {
-    try {
-      const manifest = JSON.parse(packageFile.content);
-      add(confirmed, "Node.js / npm", "package.json");
-      const dependencies = {
-        ...(manifest.dependencies || {}),
-        ...(manifest.devDependencies || {})
-      };
-      const dependencyNames = Object.keys(dependencies);
-      const dependencyLabels = [
-        ["react", "React"], ["next", "Next.js"], ["vite", "Vite"],
-        ["express", "Express"], ["@tanstack/react-router", "TanStack Router"],
-        ["tailwindcss", "Tailwind CSS"], ["typescript", "TypeScript"],
-        ["mysql2", "MySQL client"], ["cloudinary", "Cloudinary"],
-        ["multer", "Multer"], ["bcrypt", "bcrypt"], ["cors", "CORS"]
-      ];
-      for (const [dependency, label] of dependencyLabels) {
-        if (dependencyNames.includes(dependency)) add(inferred, label, `package.json dependency: ${dependency}; source usage not verified`);
-      }
-    } catch {
-      add(inferred, "Node.js / npm", "package.json file present; manifest could not be parsed");
-    }
-  }
-  if (fileNames.has("requirements.txt") || fileNames.has("pyproject.toml")) add(confirmed, "Python packaging", "Python dependency manifest");
-  if (fileNames.has("pom.xml")) add(confirmed, "Maven", "pom.xml");
-  if (fileNames.has("build.gradle") || fileNames.has("build.gradle.kts")) add(confirmed, "Gradle", "Gradle build file");
-  if (fileNames.has("cargo.toml")) add(confirmed, "Cargo", "Cargo.toml");
-  if (fileNames.has("go.mod")) add(confirmed, "Go modules", "go.mod");
-  if (fileNames.has("dockerfile")) add(confirmed, "Docker", "Dockerfile");
-  if (fileNames.has("tsconfig.json") && !confirmed.has("TypeScript")) add(inferred, "TypeScript", "tsconfig.json");
-  if ((fileNames.has("vite.config.ts") || fileNames.has("vite.config.js")) && !confirmed.has("Vite")) add(inferred, "Vite", "Vite configuration file");
-  const sourceImportLabels = [
-    [/\bfrom\s+["']react["']|require\(["']react["']\)/, "React"],
-    [/\bfrom\s+["']express["']|require\(["']express["']\)/, "Express"],
-    [/\bfrom\s+["']mysql2["']|require\(["']mysql2["']\)/, "MySQL client"],
-    [/\bfrom\s+["']cloudinary["']|require\(["']cloudinary["']\)/, "Cloudinary"]
-  ];
-  for (const file of files) {
-    if (!/\.(js|jsx|ts|tsx|mjs|cjs)$/.test(file.path)) continue;
-    for (const [pattern, name] of sourceImportLabels) {
-      if (pattern.test(file.content)) confirm(name, `source import: ${file.path}`);
-    }
-  }
-  return {
-    confirmed: [...confirmed.entries()].map(([name, source]) => ({ name, source })),
-    inferred: [...inferred.entries()].map(([name, source]) => ({ name, source }))
-  };
-}
+/* ------------------------------------------------------------------------------------------- drawing helpers */
 
-function classifyImportantFile(file) {
-  const path = file.path.toLowerCase();
-  const name = path.split("/").pop();
-  if (/readme/.test(name)) return ["Documentation", "Repository documentation and usage context."];
-  if (/package\.json|requirements\.txt|pyproject\.toml|pom\.xml|build\.gradle|cargo\.toml|go\.mod/.test(name)) {
-    return ["Dependencies", "Declares runtime or development dependencies."];
-  }
-  if (/dockerfile|tsconfig|vite\.config|next\.config|angular\.json|\.env\.example/.test(name)) {
-    return ["Configuration", "Configures application tooling or deployment."];
-  }
-  if (/(frontend|client|web|public|ui)/.test(path)) return ["Frontend", "Frontend entry point or browser-facing code."];
-  if (/(backend|server|api|route|controller|model)/.test(path)) return ["Backend/API", "Backend, API, route, or data-layer code."];
-  return ["Application", "Selected application source file."];
-}
+const bottomLimit = (doc) => doc.page.height - doc.page.margins.bottom - FOOTER_RESERVE;
 
-function writeFooter(doc, url, pageNumber) {
-  const bottomMargin = doc.page.margins.bottom;
-  const y = doc.page.height - bottomMargin - 18;
-  doc.save();
-  doc.strokeColor(COLORS.line)
-    .moveTo(doc.page.margins.left, y - 7)
-    .lineTo(doc.page.width - doc.page.margins.right, y - 7)
-    .stroke();
-  doc.fillColor(COLORS.muted).fontSize(8).text("LensRepo", doc.page.margins.left, y, {
-    width: 58,
-    height: 10,
-    lineBreak: false
-  });
-  doc.text(shortPath(url, 72), doc.page.margins.left + 68, y, {
-    width: 340,
-    height: 10,
-    lineBreak: false,
-    link: url
-  });
-  doc.text(`Page ${pageNumber}`, doc.page.width - doc.page.margins.right - 58, y, {
-    width: 58,
-    height: 10,
-    align: "right",
-    lineBreak: false
-  });
-  doc.restore();
+function ensureSpace(doc, height) {
+  if (doc.y + height > bottomLimit(doc)) doc.addPage();
 }
 
 function drawPageBackground(doc) {
@@ -172,724 +120,872 @@ function drawPageBackground(doc) {
   doc.restore();
 }
 
-function prependPageBackgrounds(doc) {
-  const background = [
-    "q",
-    "/DeviceRGB cs",
-    "0.043137254901960784 0.07058823529411765 0.12549019607843137 scn",
-    `0 0 ${doc.page.width} ${doc.page.height} re`,
-    "f",
-    "Q",
-    ""
-  ].join("\n");
-  for (const page of doc._pageBuffer) {
-    page.content.buffer.unshift(Buffer.from(`${background}\n`));
-  }
-}
-
 function sectionTitle(doc, title, subtitle) {
-  doc.fillColor(COLORS.navy).rect(52, 48, 490, 28).fill();
-  doc.fillColor(COLORS.cyan).fontSize(9).font("Helvetica-Bold").text("LENSREPO REPORT", 64, 58, {
-    width: 140,
-    height: 12,
-    lineBreak: false
-  });
-  doc.fillColor(COLORS.cyan).rect(52, 88, 490, 3).fill();
-  doc.fillColor(COLORS.ink).fontSize(22).font("Helvetica-Bold").text(title, 52, 108, { width: 490 });
-  if (subtitle) doc.fillColor(COLORS.muted).fontSize(10).font("Helvetica").text(subtitle, 52, 138, { width: 490 });
-  doc.y = 168;
+  doc.rect(LEFT, 48, WIDTH, 28).fill(COLORS.navy);
+  doc
+    .fillColor(COLORS.cyan)
+    .fontSize(9)
+    .font("Helvetica-Bold")
+    .text("LENSREPO REPORT", 64, 58, { width: 140, height: 12, lineBreak: false });
+  doc.fillColor(COLORS.cyan).rect(LEFT, 88, WIDTH, 3).fill();
+  doc
+    .fillColor(COLORS.ink)
+    .fontSize(22)
+    .font("Helvetica-Bold")
+    .text(pdfSafe(title), LEFT, 108, { width: WIDTH });
+  let y = doc.y + 4;
+  if (subtitle) {
+    doc
+      .fillColor(COLORS.muted)
+      .fontSize(10)
+      .font("Helvetica")
+      .text(pdfSafe(subtitle), LEFT, y, { width: WIDTH });
+    y = doc.y + 4;
+  }
+  doc.x = LEFT;
+  doc.y = y + 14;
 }
 
-function keyValue(doc, label, value, y) {
-  doc.fillColor(COLORS.muted).fontSize(9).font("Helvetica-Bold").text(label, 52, y, { width: 125 });
-  doc.fillColor(COLORS.ink).fontSize(10).font("Helvetica").text(safeText(value == null ? "" : String(value)), 180, y, { width: 360 });
+function continuationHeader(doc, title) {
+  doc
+    .fillColor(COLORS.cyan)
+    .fontSize(8)
+    .font("Helvetica-Bold")
+    .text(`LENSREPO REPORT  |  ${pdfSafe(title).toUpperCase()} (CONTINUED)`, LEFT, 40, {
+      width: WIDTH,
+      lineBreak: false,
+    });
+  doc.fillColor(COLORS.cyan).rect(LEFT, 54, WIDTH, 1.5).fill();
+  doc.x = LEFT;
+  doc.y = 72;
+}
+
+function heading(doc, text, size = 12) {
+  ensureSpace(doc, size + 30);
+  doc.moveDown(0.5);
+  doc
+    .fillColor(COLORS.ink)
+    .font("Helvetica-Bold")
+    .fontSize(size)
+    .text(pdfSafe(text), LEFT, doc.y, { width: WIDTH });
+  doc.moveDown(0.3);
+}
+
+function paragraph(doc, text, { size = 10, color = COLORS.ink, italic = false } = {}) {
+  const safe = pdfSafe(text);
+  doc.font(italic ? "Helvetica-Oblique" : "Helvetica").fontSize(size);
+  ensureSpace(doc, Math.min(doc.heightOfString(safe, { width: WIDTH }), 120) + 4);
+  doc.fillColor(color).text(safe, LEFT, doc.y, { width: WIDTH, lineGap: 2 });
+  doc.moveDown(0.3);
+}
+
+function bullets(doc, items, { max = items.length, size = 10 } = {}) {
+  doc.font("Helvetica").fontSize(size);
+  for (const item of items.slice(0, max)) {
+    const text = pdfSafe(item);
+    doc.font("Helvetica").fontSize(size);
+    const height = doc.heightOfString(text, { width: WIDTH - 14, lineGap: 2 });
+    ensureSpace(doc, Math.min(height, 60) + 4);
+    const y = doc.y;
+    doc.fillColor(COLORS.cyan).text("*", LEFT, y, { width: 10, lineBreak: false });
+    doc.fillColor(COLORS.ink).text(text, LEFT + 14, y, { width: WIDTH - 14, lineGap: 2 });
+    doc.moveDown(0.15);
+  }
+  doc.x = LEFT;
+}
+
+function keyValue(doc, label, value) {
+  const text = pdfSafe(safeText(value == null ? "" : String(value), "Not available"));
+  doc.font("Helvetica").fontSize(10);
+  const height = Math.max(doc.heightOfString(text, { width: 360 }), 12);
+  ensureSpace(doc, height + 6);
+  const y = doc.y;
+  doc
+    .fillColor(COLORS.muted)
+    .fontSize(9)
+    .font("Helvetica-Bold")
+    .text(label, LEFT, y, { width: 125, lineBreak: false });
+  doc.fillColor(COLORS.ink).fontSize(10).font("Helvetica").text(text, 180, y, { width: 360 });
+  doc.x = LEFT;
+  doc.y = y + height + 7;
 }
 
 function tableHeader(doc, columns) {
   const y = doc.y;
-  doc.fillColor("#163d5d").rect(52, y, 490, 22).fill();
-  let x = 62;
+  doc.fillColor(COLORS.head).rect(LEFT, y, WIDTH, 22).fill();
+  let x = LEFT + 10;
   for (const column of columns) {
-    doc.fillColor("#ffffff").font("Helvetica-Bold").fontSize(8).text(column.label, x, y + 7, {
-      width: column.width,
-      height: 10,
-      lineBreak: false
-    });
+    doc
+      .fillColor("#ffffff")
+      .font("Helvetica-Bold")
+      .fontSize(8)
+      .text(column.label, x, y + 7, { width: column.width - 10, height: 10, lineBreak: false });
     x += column.width;
   }
+  doc.x = LEFT;
   doc.y = y + 28;
 }
 
-function tableRow(doc, values, widths, alternate) {
-  let y = doc.y;
-  let height = Math.max(...values.map((value, index) =>
-    doc.heightOfString(String(value), { width: widths[index] - 12, fontSize: 8.5 }) + 12
-  ), 22);
-  if (y + height > doc.page.height - doc.page.margins.bottom - 28) {
+function tableRow(doc, columns, values, alternate, statusColumn = -1) {
+  const measure = () =>
+    Math.max(
+      ...values.map((value, index) => {
+        doc.font(index === 0 ? "Helvetica-Bold" : "Helvetica").fontSize(8.5);
+        return doc.heightOfString(pdfSafe(value), { width: columns[index].width - 14 }) + 12;
+      }),
+      22,
+    );
+  let height = Math.min(measure(), bottomLimit(doc) - 120);
+  if (doc.y + height > bottomLimit(doc)) {
     doc.addPage();
-    sectionTitle(doc, "Major project features", "Continuation of source-verified feature evidence.");
-    y = doc.y;
-    height = Math.max(...values.map((value, index) =>
-      doc.heightOfString(String(value), { width: widths[index] - 12, fontSize: 8.5 }) + 12
-    ), 22);
+    tableHeader(doc, columns);
+    height = Math.min(measure(), bottomLimit(doc) - doc.y);
   }
-  if (alternate) doc.fillColor(COLORS.soft).rect(52, y - 3, 490, height).fill();
-  let x = 62;
+  const y = doc.y;
+  if (alternate)
+    doc
+      .fillColor(COLORS.soft)
+      .rect(LEFT, y - 3, WIDTH, height)
+      .fill();
+  let x = LEFT + 10;
   values.forEach((value, index) => {
-    doc.fillColor(COLORS.ink).font("Helvetica").fontSize(8.5).text(String(value), x, y + 3, {
-      width: widths[index] - 12,
-      height: height - 6
-    });
-    x += widths[index];
+    doc
+      .fillColor(index === statusColumn ? STATUS_COLORS[value] || COLORS.ink : COLORS.ink)
+      .font(index === 0 || index === statusColumn ? "Helvetica-Bold" : "Helvetica")
+      .fontSize(8.5)
+      .text(pdfSafe(value), x, y + 3, { width: columns[index].width - 14, height: height - 6 });
+    x += columns[index].width;
   });
+  doc.x = LEFT;
   doc.y = y + height;
 }
 
-function addList(doc, items, options = {}) {
-  const max = options.max || items.length;
-  items.slice(0, max).forEach((item) => {
-    doc.fillColor(COLORS.cyan).fontSize(10).text("•", { continued: true, lineGap: 2 });
-    doc.fillColor(COLORS.ink).fontSize(10).text(` ${item}`, { indent: 8, width: 470, lineGap: 2 });
-  });
-}
-
-function extractSourceSignals(file) {
-  const content = file.content;
-  const endpoints = [
-    ...[...content.matchAll(/\b(?:app|router)\.(get|post|put|patch|delete|use)\s*\(\s*["'`]([^"'`]+)["'`]/gi)].map((m) => `${m[1].toUpperCase()} ${m[2]}`),
-    ...[...content.matchAll(/@\s*(?:Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*)?["'`]([^"'`]+)["'`]/gi)].map((m) => `MAPPED ${m[1]}`),
-    ...[...content.matchAll(/@\s*(?:app|router)\.(?:route|api_route)\s*\(\s*["'`]([^"'`]+)["'`]/gi)].map((m) => `ROUTE ${m[1]}`),
-    ...[...content.matchAll(/\b(?:fetch|axios\.(?:get|post|put|patch|delete)|requests\.(?:get|post|put|patch|delete))\s*\(\s*[`"']([^`"']+)[`"']/gi)].map((m) => `CLIENT ${m[1]}`)
-  ];
-  const functions = [
-    ...[...content.matchAll(/\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]),
-    ...[...content.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/g)].map((m) => m[1]),
-    ...[...content.matchAll(/\b(?:public|private|protected|static|async)?\s*([A-Za-z_$][\w$]*)\s*\([^)\n]*\)\s*\{/g)].map((m) => m[1])
-  ];
-  const executableContent = content
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "")
-    .replace(/^\s*#.*$/gm, "");
-  const sql = [
-    ...[...executableContent.matchAll(/(?:execute|query|raw\s*\()[\s\S]{0,80}?[`"']([\s\S]{0,320}?)[`"']/gi)]
-      .map((m) => m[1])
-      .filter((statement) => /\b(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b/i.test(statement))
-      .map((statement) => statement.replace(/\s+/g, " ").trim()),
-    ...(/\.sql$/i.test(file.path)
-      ? executableContent.split(/\r?\n/)
-        .filter((line) => /^\s*(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b/i.test(line.trim()))
-        .map((line) => line.trim().slice(0, 320).replace(/\s+/g, " "))
-      : [])
-  ];
-  return {
-    endpoints: [...new Set(endpoints)].slice(0, 12),
-    functions: [...new Set(functions)].filter((name) => !["if", "for", "while", "switch", "catch"].includes(name)).slice(0, 16),
-    sql: [...new Set(sql)].slice(0, 8),
-    auth: /\b(login|register|signup|authenticate|authorization|bcrypt|password|token|session|jwt|oauth)\b/i.test(content),
-    uploads: /\b(upload|multer|cloudinary|multipart|formdata|file input|presigned)\b/i.test(content),
-    validation: /\b(validate|validation|required|joi|zod|schema|sanitize|pydantic|bean validation)\b/i.test(content),
-    mock: /\b(mock|mocked|fixture|fake data|dummy data|sample data|placeholder|lorem ipsum)\b/i.test(content),
-    externalCalls: /\b(fetch|axios|requests|http\.|https?\.|stripe|paypal|razorpay|cloudinary|firebase|supabase|openai|groq)\b/i.test(content)
-  };
-}
-
-function cleanReadmeMarkdown(markdown) {
-  return markdown
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/https?:\/\/\S+/g, " ")
-    .replace(/^\s*#{1,6}\s*/gm, "")
-    .replace(/^\s*[-*+]\s+/gm, "")
-    .replace(/^\s*\d+\.\s+/gm, "")
-    .replace(/[`*_>{}|]/g, " ")
-    .replace(/\r/g, "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/[ \t]{2,}/g, " ")
-    .trim();
-}
-
-function extractProjectDescription(readme, files) {
-  if (readme) {
-    const cleaned = cleanReadmeMarkdown(readme.content);
-    const paragraphs = cleaned.split(/\n\s*\n/).map((part) =>
-      part.replace(/\n/g, " ").replace(/\b(Build|CI|License|npm|Version)\s*:\s*/gi, "").trim()
-    ).filter((part) => part.length >= 35 && !/\[[\w .-]+\]\(/.test(part));
-    if (paragraphs[0]) return paragraphs[0].slice(0, 900);
-  }
-  for (const file of files) {
-    const match = file.content.match(/(?:description|about|purpose)\s*[:=]\s*["'`]([^"'`]{35,400})["'`]/i);
-    if (match) return match[1].trim();
-  }
-  return "A software project whose purpose could not be established from the inspected repository evidence.";
-}
-
-function classifyRepositoryType(evidence) {
-  const { code, data, documentation, infrastructure } = evidence.artifactCounts;
-  if (data > 0 && code === 0) return "Data or dataset repository";
-  if (code > 0 && data > code) return "Code and data repository";
-  if (code >= 2 && evidence.routeFiles.length === 0 && evidence.frontendFiles.length === 0) {
-    return "Source-code collection, library, CLI, or utility repository";
-  }
-  if (evidence.frontendFiles.length && evidence.routeFiles.length) return "Full-stack application";
-  if (evidence.frontendFiles.length) return "Frontend or client application";
-  if (evidence.routeFiles.length) return "Backend, API, or service repository";
-  if (documentation > code && documentation > infrastructure) return "Documentation repository";
-  if (infrastructure > code && infrastructure > documentation) return "Configuration or infrastructure repository";
-  return "General software repository";
-}
-
-function extensionOf(path) {
-  return path.split(".").pop()?.toLowerCase() || "";
-}
-
-function artifactKind(file) {
-  const extension = extensionOf(file.path);
-  if (["csv", "tsv", "parquet", "jsonl", "jpg", "jpeg", "png", "gif", "svg", "mp3", "mp4", "wav"].includes(extension) ||
-      /(^|\/)(data|datasets?|fixtures?|examples?|samples?|assets?)\//i.test(file.path)) return "data";
-  if (["md", "mdx", "txt", "rst"].includes(extension) || /readme|docs?/i.test(file.path)) return "documentation";
-  if (["yaml", "yml", "toml", "xml", "ini", "conf", "dockerfile", "env"].includes(extension) ||
-      /(^|\/)(config|configs|configuration|\.github|docker|deploy|k8s|terraform)\//i.test(file.path) ||
-      /dockerfile|eslint|prettier|tsconfig|vite\.config|next\.config|tailwind\.config/i.test(file.path)) return "infrastructure";
-  return "code";
-}
-
-function classifyFileRole(file) {
-  const path = file.path.toLowerCase();
-  const name = path.split("/").pop() || "";
-  if (/^test|^tests|(^|\/)(test|tests|__tests__|spec)(\/|$)|\.(test|spec)\.[^.]+$|_test\.[^.]+$/i.test(path) ||
-      /(^|\/)(fixtures?|mocks?|examples?|samples?)\//i.test(path)) return "test-or-fixture";
-  if (/(^|\/)(docs?|documentation|readme)(\/|$)|readme|\.md$|\.rst$|\.txt$/i.test(path)) return "documentation";
-  if (/\.(json|ya?ml|toml|xml|ini|conf|lock)$|(^|\/)(config|configs|\.github|docker|k8s|terraform)(\/|$)|dockerfile/i.test(path)) return "configuration";
-  if (/\.(csv|tsv|parquet|jsonl|jpg|jpeg|png|gif|svg|mp3|mp4|wav)$|(^|\/)(data|datasets?|assets?|public)(\/|$)/i.test(path)) return "data";
-  if (name === "package.json" || name === "requirements.txt" || name === "pyproject.toml" || name === "pom.xml" ||
-      name === "build.gradle" || name === "cargo.toml" || name === "go.mod") return "dependency";
-  return "application";
-}
-
-function extractProjectEvidence(files, tree) {
-  const readme = files.find((file) => /readme/i.test(file.path));
-  const headings = readme?.content.match(/^#{2,4}\s+(.+)$/gm)?.map((line) => line.replace(/^#+\s+/, "").replace(/[^\w &/-]/g, "").trim()) || [];
-  const applicationFiles = files.filter((file) => {
-    const role = classifyFileRole(file);
-    return role === "application";
-  });
-  const testFiles = files.filter((file) => classifyFileRole(file) === "test-or-fixture");
-  const routeFiles = applicationFiles.filter((file) =>
-    (!/\.(md|txt|json|ya?ml|toml|csv)$/i.test(file.path)) &&
-    (/route|controller|endpoint/i.test(file.path) || extractSourceSignals(file).endpoints.length)
-  );
-  const controllerFiles = applicationFiles.filter((file) => /controller/i.test(file.path));
-  const modelFiles = applicationFiles.filter((file) => /model|schema|entity|migration|database|db/i.test(file.path));
-  const frontendFiles = applicationFiles.filter((file) =>
-    /\.(html|css|scss|sass|less|js|jsx|ts|tsx|vue|svelte)$/i.test(file.path) &&
-    (/frontend|public|client|src|app|components|pages|views|ui|templates/i.test(file.path) ||
-     /\.(html|vue|svelte)$/i.test(file.path))
-  );
-  const pageFiles = frontendFiles.filter((file) =>
-    /(^|\/)(page|layout)\.(html|js|jsx|ts|tsx)$/i.test(file.path) ||
-    /(^|\/)pages?\//i.test(file.path)
-  );
-  const features = [];
-  const seen = new Set();
-  const addFeature = (title, evidence, detail, status = "UNVERIFIED") => {
-    const key = title.toLowerCase();
-    if (!title || seen.has(key)) return;
-    seen.add(key);
-  features.push({ title, evidence: evidence.slice(0, 4), detail, status });
-  };
-  for (const route of routeFiles) {
-    const base = route.path.split("/").pop().replace(/routes?/i, "").replace(/\.[^.]+$/, "");
-    const title = base.replace(/[-_]/g, " ").trim();
-    const signals = extractSourceSignals(route);
-    const controller = controllerFiles.find((file) => file.path.toLowerCase().includes(title.replace(/\s+/g, "")));
-    addFeature(
-      title || "API route group",
-      [route.path, controller?.path].filter(Boolean),
-      signals.endpoints.length
-        ? `Source exposes ${signals.endpoints.slice(0, 5).join(", ")}${signals.mock ? " and contains mock or fixture indicators." : "."}`
-        : "Route file was inspected, but no literal HTTP endpoint declaration was verified.",
-      signals.endpoints.length ? (signals.mock ? "PARTIALLY IMPLEMENTED" : "IMPLEMENTED") : "UNVERIFIED"
-    );
-  }
-  for (const page of frontendFiles.filter((file) => /\.html$/i.test(file.path))) {
-    const name = page.path.split("/").pop().replace(/\.html$/i, "").replace(/[-_]/g, " ");
-    addFeature(name, [page.path], "Browser-facing page source was inspected.", "IMPLEMENTED");
-  }
-  for (const page of pageFiles) {
-    const segments = page.path.split("/");
-    const pageSegment = segments.length > 1 ? segments[segments.length - 2] : segments[0];
-    const name = pageSegment.replace(/^\[|\]$/g, "").replace(/[-_]/g, " ").trim();
-    addFeature(name || "Application page", [page.path], "Application page source was inspected.", "IMPLEMENTED");
-  }
-  for (const heading of headings.filter((heading) => /feature|roommate|market|complaint|event|lost|find|report/i.test(heading))) {
-    addFeature(heading, [readme?.path].filter(Boolean), "README documentation only; matching implementation was not established by this candidate.", "PLANNED / DOCUMENTED ONLY");
-  }
-  const planned = headings.filter((heading) => /future|planned|roadmap|coming soon|todo/i.test(heading));
-  const implementationEvidence = files.map((file) => ({ path: file.path, ...extractSourceSignals(file) }))
-    .filter((item) => item.endpoints.length || item.functions.length || item.sql.length || item.auth || item.uploads || item.validation || item.externalCalls);
-  const codeFiles = files.filter((file) => artifactKind(file) === "code" && /\.(c|cc|cpp|cxx|h|hpp|java|kt|py|pyi|js|jsx|ts|tsx|go|rs|rb|php|cs|fs|swift)$/i.test(file.path));
-  const dataFiles = files.filter((file) => artifactKind(file) === "data");
-  const codeByExtension = new Map();
-  codeFiles.forEach((file) => {
-    const extension = extensionOf(file.path);
-    if (!codeByExtension.has(extension)) codeByExtension.set(extension, []);
-    codeByExtension.get(extension).push(file);
-  });
-  if (codeFiles.length >= 2 && !features.some((feature) => /solution collection|code collection/i.test(feature.title))) {
-    for (const [extension, group] of codeByExtension) {
-      if (group.length < 2) continue;
-      const label = { cpp: "C++", cc: "C++", cxx: "C++", py: "Python", java: "Java", js: "JavaScript", ts: "TypeScript", go: "Go", rs: "Rust" }[extension] || extension.toUpperCase();
-      addFeature(
-        `${label} solution collection`,
-        group.slice(0, 6).map((file) => file.path),
-        `Implemented ${label} source collection with ${group.length} inspected files. Representative functions and source paths are documented; individual problem correctness is not inferred.`,
-        "IMPLEMENTED"
-      );
-    }
-  }
-  if (dataFiles.length) {
-    const dataEvidence = dataFiles.slice(0, 8).map((file) => {
-      const preview = file.content.split(/\r?\n/).slice(0, 2).join(" | ").slice(0, 260);
-      return `${file.path}${preview ? ` (${preview})` : ""}`;
+function writeFooters(doc, url) {
+  const range = doc.bufferedPageRange();
+  for (let index = 0; index < range.count; index += 1) {
+    doc.switchToPage(range.start + index);
+    const saved = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0; // allow drawing inside the bottom margin without triggering a new page
+    const y = doc.page.height - 40;
+    doc.save();
+    doc
+      .strokeColor(COLORS.line)
+      .lineWidth(0.5)
+      .moveTo(LEFT, y - 8)
+      .lineTo(LEFT + WIDTH, y - 8)
+      .stroke();
+    doc.fillColor(COLORS.muted).font("Helvetica").fontSize(8);
+    doc.text("LensRepo", LEFT, y, { width: 58, height: 10, lineBreak: false });
+    doc.text(shortPath(url, 72), LEFT + 68, y, {
+      width: 340,
+      height: 10,
+      lineBreak: false,
+      link: url,
     });
-    addFeature(
-      "Repository data assets",
-      dataFiles.slice(0, 8).map((file) => file.path),
-      `The repository contains ${dataFiles.length} inspected data file(s). Representative headers or rows: ${dataEvidence.join("; ")}. These are existing data assets, not planned application features.`,
-      "IMPLEMENTED"
-    );
+    doc.text(`Page ${index + 1} of ${range.count}`, LEFT + WIDTH - 80, y, {
+      width: 80,
+      height: 10,
+      align: "right",
+      lineBreak: false,
+    });
+    doc.restore();
+    doc.page.margins.bottom = saved;
   }
-  return {
-    readmePurpose: extractProjectDescription(readme, files),
-    projectDescription: extractProjectDescription(readme, files),
-    features: features.slice(0, 18),
-    planned: planned.slice(0, 8),
-    routeFiles: routeFiles.map((file) => file.path),
-    controllerFiles: controllerFiles.map((file) => file.path),
-    modelFiles: modelFiles.map((file) => file.path),
-    frontendFiles: frontendFiles.map((file) => file.path),
-    pageFiles: pageFiles.map((file) => file.path),
-    artifactCounts: {
-      code: codeFiles.length,
-      data: dataFiles.length,
-      documentation: files.filter((file) => artifactKind(file) === "documentation").length,
-      infrastructure: files.filter((file) => artifactKind(file) === "infrastructure").length
-    },
-    repositoryType: null,
-    implementationEvidence,
-    architecture: {
-      frontend: frontendFiles.length > 0,
-      backend: routeFiles.length > 0 || controllerFiles.length > 0,
-      database: modelFiles.length > 0 || files.some((file) => /db|database/i.test(file.path) && /mysql|sql|database|pool/i.test(file.content))
-    }
-  };
 }
 
-function constrainAnalysisToEvidence(analysis, evidence, files) {
-  const validPaths = new Set(files.map((file) => file.path));
-  const implementationPaths = new Set(evidence.implementationEvidence.map((item) => item.path));
-  const isDocumentation = (path) => DOCUMENTATION_EXTENSIONS.has(path.split(".").pop()?.toLowerCase()) ||
-    /readme|docs?/i.test(path);
-
-  return {
-    ...analysis,
-    features: analysis.features.map((feature) => {
-      const evidencePaths = feature.evidence.filter((path) => validPaths.has(path));
-      const implementation = feature.implementation.filter((item) => validPaths.has(item.path));
-      const hasSourceEvidence = evidencePaths.some((path) => !isDocumentation(path)) ||
-        implementation.some((item) => implementationPaths.has(item.path));
-      let status = feature.status;
-      if (!hasSourceEvidence && status === "IMPLEMENTED") {
-        status = evidencePaths.length ? "PLANNED / DOCUMENTED ONLY" : "UNVERIFIED";
-      } else if (!hasSourceEvidence && status === "PARTIALLY IMPLEMENTED") {
-        status = evidencePaths.length ? "PLANNED / DOCUMENTED ONLY" : "UNVERIFIED";
-      }
-      return {
-        ...feature,
-        status,
-        evidence: evidencePaths,
-        implementation,
-        workflow: hasSourceEvidence ? feature.workflow : []
-      };
-    })
-  };
+function codeBlock(doc, lines) {
+  const text = lines.map((line) => pdfSafe(line)).join("\n");
+  doc.font("Courier").fontSize(8.5);
+  const height = doc.heightOfString(text, { width: WIDTH - 20 }) + 14;
+  ensureSpace(doc, height + 6);
+  const y = doc.y;
+  doc.fillColor(COLORS.soft).rect(LEFT, y, WIDTH, height).fill();
+  doc.fillColor(COLORS.cyan).rect(LEFT, y, 3, height).fill();
+  doc
+    .fillColor(COLORS.ink)
+    .font("Courier")
+    .fontSize(8.5)
+    .text(text, LEFT + 12, y + 7, { width: WIDTH - 20 });
+  doc.x = LEFT;
+  doc.y = y + height + 8;
 }
 
-function buildDeterministicAnalysis(evidence, technologies, fileCount, skippedCount) {
-  const signals = evidence.implementationEvidence;
-  const notes = [
-    `The report inspected ${signals.length} files with extractable implementation signals.`,
-    evidence.architecture.frontend
-      ? "Client-facing source was found and reviewed."
-      : "No client-facing source was verified in the bounded selection.",
-    evidence.architecture.backend
-      ? `${evidence.routeFiles.length} route or endpoint-bearing files were identified.`
-      : "No backend route/controller architecture was verified.",
-    evidence.architecture.database
-      ? "Database, model, schema, or persistence evidence was found."
-      : "No database or persistence implementation was verified."
-  ];
-  const advanced = [];
-  if (signals.some((item) => item.externalCalls)) advanced.push("External service or HTTP call syntax was detected in source; the specific provider behavior is limited to the referenced files.");
-  if (signals.some((item) => item.auth)) advanced.push("Authentication or session-related code was detected; authorization guarantees require review of the complete request path.");
-  if (signals.some((item) => item.uploads)) advanced.push("Upload or media-handling syntax was detected in source.");
-  if (signals.some((item) => item.mock)) advanced.push("Mock, fixture, sample, or placeholder data indicators were detected; affected flows are not treated as fully live integrations.");
-  const limitations = [
-    `The report inspected ${fileCount - skippedCount} selected files and skipped or could not load ${skippedCount} repository files.`,
-    "Pattern-based evidence extraction may miss framework-specific conventions that are not represented by recognizable source syntax."
-  ];
-  if (!evidence.architecture.database) limitations.push("No database implementation was verified, so persistence claims are not made.");
-  return {
-    problemStatement: evidence.projectDescription,
-    objectives: [],
-    architecture: `${evidence.repositoryType || "General software repository"}: ${notes.join(" ")}`,
-    communication: evidence.architecture.frontend && evidence.architecture.backend
-      ? "Client and server boundaries are represented by the inspected frontend and route-bearing source files; exact request/response wiring is documented only where calls or endpoints were extracted."
-      : "Component communication could not be fully established from the inspected source.",
-    features: [],
-    workflows: [],
-    advancedFeatures: advanced,
-    technicalAnalysis: notes,
-    limitations,
-    futureScope: skippedCount
-      ? ["Review the skipped or unavailable source files before making completeness claims."]
-      : [],
-    conclusion: `The repository documentation is grounded in ${technologies.confirmed.length + technologies.inferred.length} detected technology signals and source evidence rather than filenames alone.`
-  };
+function languageBars(doc, languages, max) {
+  const total = languages.reduce((sum, [, count]) => sum + count, 0) || 1;
+  for (const [name, count] of languages.slice(0, max)) {
+    ensureSpace(doc, 18);
+    const y = doc.y;
+    const share = count / total;
+    doc
+      .fillColor(COLORS.ink)
+      .font("Helvetica")
+      .fontSize(9)
+      .text(pdfSafe(name), LEFT, y, { width: 110, lineBreak: false });
+    doc
+      .fillColor(COLORS.soft)
+      .rect(LEFT + 120, y + 1, 270, 9)
+      .fill();
+    doc
+      .fillColor(COLORS.cyan)
+      .rect(LEFT + 120, y + 1, Math.max(2, 270 * share), 9)
+      .fill();
+    doc
+      .fillColor(COLORS.muted)
+      .fontSize(8.5)
+      .text(`${Math.round(share * 100)}%  (${count} files)`, LEFT + 400, y + 1, {
+        width: 90,
+        lineBreak: false,
+      });
+    doc.x = LEFT;
+    doc.y = y + 17;
+  }
 }
 
-function reportPage(doc, title, subtitle) {
-  doc.addPage();
-  sectionTitle(doc, title, subtitle);
+function firstSentence(text, max = 150) {
+  const clean = String(text || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const sentence = clean.match(/^(.+?[.!?])(\s|$)/)?.[1] || clean;
+  return sentence.length > max ? `${sentence.slice(0, max - 3)}...` : sentence;
+}
+
+/* ------------------------------------------------------------------------------------------- report */
+
+function mergeAnalysis(deterministic, ai) {
+  return {
+    ...deterministic,
+    ...ai,
+    problemStatement: ai.problemStatement || deterministic.problemStatement,
+    objectives: ai.objectives.length ? ai.objectives : deterministic.objectives,
+    advancedFeatures: ai.advancedFeatures.length
+      ? ai.advancedFeatures
+      : deterministic.advancedFeatures,
+    technicalAnalysis: ai.technicalAnalysis.length
+      ? ai.technicalAnalysis
+      : deterministic.technicalAnalysis,
+    limitations: [...new Set([...deterministic.limitations, ...ai.limitations])],
+    futureScope: [...new Set([...deterministic.futureScope, ...ai.futureScope])],
+  };
 }
 
 async function generatePdfReport(data) {
   const { repository, tree, files } = data;
   const url = safeText(repository.url, `https://github.com/${repository.fullName}`);
-  const languages = collectLanguages(tree);
+  const languages = data.stats?.languages?.length
+    ? data.stats.languages
+        .filter(
+          (entry) =>
+            !["JSON", "YAML", "TOML", "XML", "Markdown"].includes(entry.name) ||
+            data.stats.languages.length <= 3,
+        )
+        .map((entry) => [entry.name, entry.count])
+    : collectLanguages(tree);
   const technologies = detectTechnologies(files, tree);
   const evidence = extractProjectEvidence(files, tree);
   evidence.repositoryType = classifyRepositoryType(evidence);
+  const fileCount = tree.filter((item) => item.type === "blob").length;
   const reportSelection = data.reportSelection || {
     inspected: files.map((file) => file.path),
-    skipped: tree.filter((item) => item.type === "blob" && !files.some((file) => file.path === item.path)).map((item) => item.path),
+    skipped: tree
+      .filter((item) => item.type === "blob" && !files.some((file) => file.path === item.path))
+      .map((item) => item.path),
     candidateCount: files.length,
-    failed: []
+    failed: [],
   };
   const deterministicAnalysis = buildDeterministicAnalysis(
     evidence,
     technologies,
-    tree.filter((item) => item.type === "blob").length,
-    reportSelection.skipped.length
+    fileCount,
+    reportSelection.skipped.length,
   );
-  let groqAnalysis = null;
+
+  let analysis = deterministicAnalysis;
+  let analysisMode =
+    "Source-backed deterministic analysis; no AI-generated explanations were used.";
   if (process.env.GROQ_API_KEY) {
     try {
-      groqAnalysis = constrainAnalysisToEvidence(
-        await analyzePdfEvidence({ repository, technologies, evidence, files }),
-        evidence,
-        files
-      );
-      groqAnalysis = {
-        ...deterministicAnalysis,
-        ...groqAnalysis,
-        advancedFeatures: groqAnalysis.advancedFeatures.length ? groqAnalysis.advancedFeatures : deterministicAnalysis.advancedFeatures,
-        technicalAnalysis: groqAnalysis.technicalAnalysis.length ? groqAnalysis.technicalAnalysis : deterministicAnalysis.technicalAnalysis,
-        limitations: [...new Set([...deterministicAnalysis.limitations, ...groqAnalysis.limitations])],
-        futureScope: [...new Set([...deterministicAnalysis.futureScope, ...groqAnalysis.futureScope])]
-      };
+      const ai = await analyzePdfEvidence({ repository, technologies, evidence, files });
+      if (ai) {
+        analysis = mergeAnalysis(
+          deterministicAnalysis,
+          constrainAnalysisToEvidence(ai, evidence, files),
+        );
+        analysisMode = "Groq-assisted analysis constrained to supplied source evidence.";
+      }
     } catch (error) {
+      analysisMode =
+        "Groq analysis was unavailable for this report, so only source-backed deterministic analysis is shown.";
       console.warn("Groq PDF analysis unavailable; using source-backed fallback:", {
         code: error.code || "UNKNOWN",
         message: error.message,
-        providerMessage: error.providerMessage || null
       });
     }
   }
-  if (!groqAnalysis) groqAnalysis = deterministicAnalysis;
-  const analysisMode = groqAnalysis
-    ? process.env.GROQ_API_KEY && groqAnalysis !== deterministicAnalysis
-      ? "Groq-assisted analysis constrained to supplied source evidence."
-      : "Source-backed deterministic analysis; no AI-generated explanations were used."
-    : "Source-backed fallback: Groq analysis was unavailable, so no AI-generated explanations were used.";
-  const folders = [...new Set(tree.filter((item) => item.type === "tree").map((item) => item.path))];
-  const fileCount = tree.filter((item) => item.type === "blob").length;
-  const topLevel = [...new Set(tree.map((item) => item.path.split("/")[0]))].sort();
-  const importantFiles = files.map((file) => file.path);
-  const generationDate = formatDate(new Date().toISOString());
-  const doc = new PDFDocument({
-    size: "A4",
-    margins: { top: 52, right: 52, bottom: 72, left: 52 },
-    bufferPages: true,
-    info: { Title: `${repository.name} repository report`, Author: "LensRepo" }
-  });
-  const chunks = [];
-  doc.on("data", (chunk) => chunks.push(chunk));
-  doc.on("pageAdded", () => drawPageBackground(doc));
 
-  drawPageBackground(doc);
-  doc.fillColor(COLORS.cyan).fontSize(14).font("Helvetica-Bold").text("LENSREPO", 58, 68);
-  doc.fillColor("#ffffff").fontSize(38).font("Helvetica-Bold").text("Repository report", 58, 190, { width: 410 });
-  doc.fillColor(COLORS.cyan).fontSize(20).text(safeText(repository.name), 58, 300, { width: 470 });
-  doc.fillColor("#dbe7f4").fontSize(11).font("Helvetica").text(url, 58, 350, { width: 470, link: url });
-  doc.fillColor("#9fb3ca").fontSize(10).text(`Generated ${generationDate}`, 58, 390);
-  doc.fillColor("#9fb3ca").fontSize(9).text("Source-backed facts from the analyzed GitHub repository. Optional Groq explanations are evidence-constrained.", 58, 710, { width: 470 });
-
-  reportPage(doc, "Project overview", "A source-backed software project documentation report.");
-  keyValue(doc, "Repository", repository.fullName || repository.name, 145);
-  keyValue(doc, "Owner", repository.owner, 170);
-  keyValue(doc, "GitHub URL", url, 195);
-  keyValue(doc, "Default branch", repository.defaultBranch, 220);
-  keyValue(doc, "Description", repository.description || evidence.projectDescription, 245);
-  keyValue(doc, "Repository form", evidence.repositoryType, 270);
-  keyValue(doc, "Stars", Number.isFinite(repository.stars) ? repository.stars.toLocaleString() : "Not available", 295);
-  keyValue(doc, "Forks", Number.isFinite(repository.forks) ? repository.forks.toLocaleString() : "Not available", 320);
-  keyValue(doc, "Last updated", formatDate(repository.updatedAt), 345);
-  keyValue(doc, "Report generated", generationDate, 370);
-  doc.moveDown(5);
-  doc.fillColor(COLORS.soft).rect(52, 390, 490, 65).fill();
-  doc.fillColor(COLORS.ink).fontSize(10).font("Helvetica-Bold").text("Source note", 68, 408);
-  doc.font("Helvetica").fontSize(9).text("The fields above are repository metadata. No inferred product claims are included.", 68, 426, { width: 450 });
-  doc.moveDown(2);
-  doc.font("Helvetica-Bold").fontSize(12).fillColor(COLORS.ink).text("Project purpose and objectives");
-  doc.moveDown(0.35);
-  doc.font("Helvetica").fontSize(10).text(evidence.readmePurpose, { width: 490 });
-  if (groqAnalysis?.problemStatement) {
-    doc.moveDown(0.5).font("Helvetica-Bold").fontSize(11).text("Problem statement");
-    doc.font("Helvetica").fontSize(10).text(groqAnalysis.problemStatement, { width: 490 });
-  }
-  if (groqAnalysis?.objectives.length) {
-    doc.moveDown(0.4).font("Helvetica-Bold").fontSize(11).text("Objectives");
-    addList(doc, groqAnalysis.objectives, { max: 6 });
-  }
-  doc.moveDown(0.6);
-  doc.font("Helvetica-Bold").fontSize(11).text("Evidence");
-  doc.font("Helvetica").fontSize(9).fillColor(COLORS.muted).text("Purpose is summarized from the inspected README and is constrained to repository evidence.");
-  doc.moveDown(0.35).text(analysisMode);
-
-  reportPage(doc, "Technology stack and architecture", "Dependencies, source evidence, and supported architectural observations.");
-  doc.fillColor(COLORS.ink).fontSize(12).font("Helvetica-Bold").text("Languages");
-  doc.moveDown(0.4);
-  languages.length ? addList(doc, languages.map(([name, count]) => `${name} (${count} files)`), { max: 18 }) : doc.font("Helvetica").fontSize(10).text("No recognized language extensions were found.");
-  doc.moveDown(1);
-  doc.font("Helvetica-Bold").fontSize(12).text("Frameworks and technologies");
-  doc.moveDown(0.4);
-  if (technologies.confirmed.length) {
-    addList(doc, technologies.confirmed.map((item) => `${item.name} — confirmed by ${item.source}`), { max: 18 });
-  } else {
-    doc.font("Helvetica").fontSize(10).text("No confirmed technologies were detected.");
-  }
-  if (technologies.inferred.length) {
-    doc.moveDown(0.7).font("Helvetica-Bold").fontSize(11).text("Inferred from repository configuration");
-    doc.moveDown(0.3);
-    addList(doc, technologies.inferred.map((item) => `${item.name} — inferred from ${item.source}`), { max: 12 });
-  }
-  doc.moveDown(0.7);
-  doc.font("Helvetica-Bold").fontSize(11).fillColor(COLORS.ink).text("Architecture overview");
-  doc.moveDown(0.3);
-  const layers = [
-    evidence.architecture.frontend ? "Frontend: browser-facing HTML/JavaScript files were inspected." : "Frontend: not verified in the bounded source set.",
-    evidence.architecture.backend ? "Backend: route/controller files were inspected." : "Backend: not verified in the bounded source set.",
-    evidence.architecture.database ? "Database: database/model evidence was found in inspected files." : "Database: no implementation evidence was found in inspected files."
+  const folders = [
+    ...new Set(tree.filter((item) => item.type === "tree").map((item) => item.path)),
   ];
-  addList(doc, layers);
-  if (groqAnalysis?.architecture) {
-    doc.moveDown(0.5).font("Helvetica-Bold").fontSize(11).text("Evidence-based architecture analysis");
-    doc.font("Helvetica").fontSize(9).text(groqAnalysis.architecture, { width: 490 });
+  const topLevelCounts = new Map();
+  for (const item of tree) {
+    if (item.type !== "blob") continue;
+    const [first, ...rest] = item.path.split("/");
+    const entry = topLevelCounts.get(first) || { files: 0, dir: rest.length > 0 };
+    entry.files += 1;
+    topLevelCounts.set(first, entry);
   }
-  if (groqAnalysis?.communication) {
-    doc.moveDown(0.35).font("Helvetica-Bold").fontSize(11).text("Component communication");
-    doc.font("Helvetica").fontSize(9).text(groqAnalysis.communication, { width: 490 });
-  }
-
-  reportPage(doc, "Repository structure and technical details", "Relevant directories, entry points, dependencies, and configuration.");
-  doc.font("Helvetica-Bold").fontSize(12).fillColor(COLORS.ink).text("Top-level entries");
-  doc.moveDown(0.4);
-  addList(doc, topLevel, { max: 30 });
-  doc.moveDown(0.7);
-  doc.font("Helvetica-Bold").fontSize(12).text("Important directories");
-  doc.moveDown(0.4);
-  folders.length ? addList(doc, folders, { max: 28 }) : doc.font("Helvetica").fontSize(10).text("No folders were returned by GitHub.");
-  doc.moveDown(0.6);
-  doc.font("Helvetica-Bold").fontSize(11).text("Application structure");
-  addList(doc, [
-    `Frontend evidence: ${evidence.frontendFiles.slice(0, 5).join(", ") || "not verified"}`,
-    `Backend routes: ${evidence.routeFiles.slice(0, 5).join(", ") || "not verified"}`,
-    `Controllers: ${evidence.controllerFiles.slice(0, 5).join(", ") || "not verified"}`,
-    `Models/database files: ${evidence.modelFiles.slice(0, 5).join(", ") || "not verified"}`,
-    `Artifact types: ${evidence.artifactCounts.code} code, ${evidence.artifactCounts.data} data, ${evidence.artifactCounts.documentation} documentation, ${evidence.artifactCounts.infrastructure} infrastructure files inspected.`
-  ]);
-  doc.moveDown(0.5);
-  doc.font("Helvetica-Bold").fontSize(11).text("Inspection coverage");
-  addList(doc, [
-    `${reportSelection.inspected.length} source/config files inspected from ${fileCount} repository files.`,
-    `${reportSelection.skipped.length} files were outside the bounded report selection or unavailable.`,
-    reportSelection.failed.length
-      ? `Unavailable files: ${reportSelection.failed.slice(0, 4).join(", ")}${reportSelection.failed.length > 4 ? ", ..." : ""}`
-      : "No selected files failed to load."
-  ]);
-  doc.moveDown(0.5);
-  doc.font("Helvetica-Bold").fontSize(11).text("Statistics");
-  addList(doc, [`${fileCount} total files, ${folders.length} folders, ${tree.length} repository entries.`, `${files.length} important files inspected; source scan is bounded.`]);
-
-  reportPage(doc, "Major project features", "Implemented capabilities identified from README, routes, controllers, models, pages, and scripts.");
-  const reportFeatures = groqAnalysis?.features.length
-    ? groqAnalysis.features.map((feature) => ({
-      title: feature.name,
-      planned: feature.status === "PLANNED / DOCUMENTED ONLY",
-      status: feature.status,
-      detail: `${feature.purpose} ${feature.behavior}`,
-      evidence: feature.evidence
-    }))
-    : evidence.features.map((feature) => ({
-      ...feature,
-      status: feature.status || "UNVERIFIED"
-    }));
-  const implementationForFeature = (feature) => evidence.implementationEvidence.filter((item) =>
-    feature.evidence.some((path) => path === item.path)
+  const topLevel = [...topLevelCounts.entries()].sort(
+    (a, b) =>
+      Number(b[1].dir) - Number(a[1].dir) || b[1].files - a[1].files || a[0].localeCompare(b[0]),
   );
-  if (reportFeatures.length) {
-    tableHeader(doc, [{ label: "Feature", width: 150 }, { label: "Status", width: 75 }, { label: "Evidence and purpose", width: 265 }]);
-    reportFeatures.slice(0, 14).forEach((feature, index) => {
-      tableRow(doc, [feature.title, feature.status, `${feature.detail} Evidence: ${feature.evidence.join(", ") || "not verified"}`], [150, 75, 265], index % 2 === 1);
-    });
-  } else {
-    doc.font("Helvetica").fontSize(10).text("No feature could be verified from the bounded source inspection.");
-  }
-  if (evidence.planned.length) {
-    doc.moveDown(0.7).font("Helvetica-Bold").fontSize(11).text("Documented future scope");
-    addList(doc, evidence.planned);
-  }
+  const generationDate = formatDate(new Date().toISOString());
 
-  reportPage(doc, "Feature implementation details", "Source paths and implementation boundaries for the identified capabilities.");
-  if (groqAnalysis?.features.some((feature) => feature.implementation.length)) {
-    groqAnalysis.features.slice(0, 8).forEach((feature, index) => {
-      doc.fillColor(COLORS.cyan).font("Helvetica-Bold").fontSize(11).text(`${index + 1}. ${feature.name} — ${feature.status}`);
-      doc.fillColor(COLORS.ink).font("Helvetica").fontSize(9).text(`${feature.purpose} ${feature.behavior}`, { width: 490 });
-      if (feature.implementation.length) {
-        feature.implementation.forEach((item) => {
-          doc.moveDown(0.2);
-          doc.fillColor(COLORS.navy).font("Helvetica-Bold").fontSize(8.5).text(`${shortPath(item.path, 62)} :: ${item.symbol}`, { width: 490 });
-          doc.fillColor(COLORS.ink).font("Helvetica").fontSize(8.5).text(item.details, { width: 490 });
-        });
-      } else {
-        doc.fillColor(COLORS.muted).font("Helvetica-Oblique").fontSize(8.5).text("No implementation symbol was verified in the supplied source evidence.");
-      }
-      doc.moveDown(0.55);
-    });
-  } else if (reportFeatures.length) {
-    reportFeatures.slice(0, 8).forEach((feature, index) => {
-      const sourceEvidence = implementationForFeature(feature);
-      doc.fillColor(COLORS.cyan).font("Helvetica-Bold").fontSize(11)
-        .text(`${index + 1}. ${feature.title} — ${feature.status}`);
-      doc.fillColor(COLORS.ink).font("Helvetica").fontSize(9)
-        .text(feature.detail, { width: 490 });
-      if (sourceEvidence.length) {
-        sourceEvidence.slice(0, 3).forEach((item) => {
-          const details = [
-            item.endpoints.length ? `Endpoints: ${item.endpoints.join(", ")}` : "",
-            item.functions.length ? `Functions: ${item.functions.join(", ")}` : "",
-            item.sql.length ? `SQL: ${item.sql.join(" | ")}` : "",
-            item.auth ? "Authentication-related code detected." : "",
-            item.uploads ? "Upload-related code detected." : "",
-            item.validation ? "Validation-related code detected." : ""
-          ].filter(Boolean);
-          doc.moveDown(0.2).fillColor(COLORS.muted).fontSize(8.5)
-            .text(`${shortPath(item.path, 72)}${details.length ? ` — ${details.join(" ")}` : " — no specific implementation symbol was extracted."}`, { width: 490 });
-        });
-      } else {
-        doc.moveDown(0.2).fillColor(COLORS.muted).font("Helvetica-Oblique").fontSize(8.5)
-          .text("No endpoint, function, SQL, authentication, upload, or validation evidence was extracted for this feature.", { width: 490 });
-      }
-      doc.moveDown(0.55);
-    });
-  } else {
-    doc.font("Helvetica").fontSize(10).text("No recognized important files were found.");
-  }
+  const aiFeatures = analysis.features || [];
+  const aiMapped = aiFeatures.map((feature) => ({
+    title: feature.name,
+    status: feature.status,
+    detail: `${feature.purpose} ${feature.behavior}`.trim(),
+    evidence: feature.evidence,
+  }));
+  const aiTitles = new Set(aiMapped.map((feature) => feature.title.toLowerCase()));
+  // Source-derived features always remain: model output can add to them but never erase them.
+  const reportFeatures = [
+    ...aiMapped,
+    ...evidence.features
+      .filter((feature) => !aiTitles.has(feature.title.toLowerCase()))
+      .map((feature) => ({ ...feature, status: feature.status || "UNVERIFIED" })),
+  ].slice(0, 16);
+  const implementationFor = (feature) =>
+    evidence.implementationEvidence.filter((item) => feature.evidence.includes(item.path));
 
-  reportPage(doc, "Feature workflows", "Evidence-based flows across frontend, backend, and persistence boundaries.");
-  reportFeatures.slice(0, 8).forEach((feature, index) => {
-    doc.font("Helvetica-Bold").fontSize(10).fillColor(COLORS.ink).text(`${index + 1}. ${feature.title}`);
-    const analyzed = groqAnalysis?.features.find((item) => item.name.toLowerCase() === feature.title.toLowerCase());
-    if (analyzed?.workflow.length) {
-      addList(doc, analyzed.workflow.map((step, stepIndex) => `${stepIndex + 1}. ${step}`), { max: 8 });
-    } else {
-      const sourceEvidence = implementationForFeature(feature);
-      const steps = sourceEvidence.flatMap((item) => [
-        ...item.endpoints.map((endpoint) => `The inspected source declares endpoint ${endpoint} in ${item.path}.`),
-        ...item.functions.slice(0, 3).map((name) => `The inspected source defines or assigns function ${name} in ${item.path}.`),
-        ...item.sql.slice(0, 2).map((statement) => `The inspected source contains database statement ${statement} in ${item.path}.`)
+  const workflowItems = [];
+  aiFeatures
+    .slice(0, 8)
+    .forEach(
+      (feature) => feature.workflow.length && workflowItems.push([feature.name, feature.workflow]),
+    );
+  if (!workflowItems.length) {
+    reportFeatures.slice(0, 8).forEach((feature) => {
+      const steps = implementationFor(feature).flatMap((item) => [
+        ...item.endpoints
+          .filter((endpoint) => !endpoint.startsWith("CLIENT"))
+          .slice(0, 4)
+          .map((endpoint) => `${shortPath(item.path, 40)} handles ${endpoint}`),
+        ...item.sql
+          .slice(0, 2)
+          .map((statement) => `${shortPath(item.path, 40)} runs SQL: ${statement.slice(0, 80)}`),
       ]);
-      if (steps.length) {
-        addList(doc, steps.slice(0, 8));
-      } else {
-        doc.font("Helvetica").fontSize(9).text("No step-by-step workflow was verified from the inspected source for this feature.");
-      }
+      if (steps.length) workflowItems.push([feature.title, steps.slice(0, 6)]);
+    });
+  }
+
+  const allTech = [
+    ...technologies.confirmed,
+    ...technologies.inferred.map((tech) => ({ ...tech, inferred: true })),
+  ];
+
+  function render(scale) {
+    const cap = (count) => Math.max(2, Math.round(count * scale));
+    const doc = new PDFDocument({
+      size: "A4",
+      margins: { top: 52, right: 52, bottom: 72, left: 52 },
+      bufferPages: true,
+      info: { Title: pdfSafe(`${repository.name} repository report`), Author: "LensRepo" },
+    });
+    const chunks = [];
+    const finished = new Promise((resolve, reject) => {
+      doc.on("data", (chunk) => chunks.push(chunk));
+      doc.on("end", () => resolve(Buffer.concat(chunks)));
+      doc.on("error", reject);
+    });
+    let currentSection = "";
+    let manualPage = false;
+    doc.on("pageAdded", () => {
+      drawPageBackground(doc);
+      if (!manualPage && currentSection) continuationHeader(doc, currentSection);
+    });
+    const reportPage = (title, subtitle) => {
+      currentSection = title;
+      manualPage = true;
+      doc.addPage();
+      manualPage = false;
+      sectionTitle(doc, title, subtitle);
+    };
+
+    // 1. Cover
+    drawPageBackground(doc);
+    doc.fillColor(COLORS.cyan).fontSize(14).font("Helvetica-Bold").text("LENSREPO", 58, 68);
+    doc
+      .fillColor("#ffffff")
+      .fontSize(38)
+      .font("Helvetica-Bold")
+      .text("Repository report", 58, 190, { width: 410 });
+    doc
+      .fillColor(COLORS.cyan)
+      .fontSize(20)
+      .text(pdfSafe(safeText(repository.name, "Repository")), 58, 280, { width: 470 });
+    doc
+      .fillColor("#dbe7f4")
+      .fontSize(11)
+      .font("Helvetica")
+      .text(pdfSafe(url), 58, doc.y + 10, { width: 470, link: url });
+    doc
+      .fillColor("#9fb3ca")
+      .fontSize(10)
+      .text(`Generated ${generationDate}`, 58, doc.y + 10);
+    doc
+      .fillColor(COLORS.ink)
+      .fontSize(10.5)
+      .font("Helvetica")
+      .text(
+        pdfSafe(firstSentence(repository.description || evidence.projectDescription, 220)),
+        58,
+        doc.y + 28,
+        { width: 440 },
+      );
+    doc
+      .fillColor("#9fb3ca")
+      .fontSize(9)
+      .text(
+        "What the project is, which technologies it uses, and how it works - grounded in the repository's own source.",
+        58,
+        700,
+        { width: 470 },
+      );
+
+    // 2. About
+    reportPage("About the project", "What this project is and what it is for.");
+    keyValue(doc, "Repository", repository.fullName || repository.name);
+    keyValue(doc, "Type", evidence.repositoryType);
+    keyValue(
+      doc,
+      "Primary language",
+      data.stats?.primaryLanguage || repository.language || languages[0]?.[0],
+    );
+    keyValue(doc, "Branch analyzed", repository.defaultBranch);
+    keyValue(doc, "Size", `${fileCount} files in ${folders.length} folders`);
+    keyValue(
+      doc,
+      "Stars / forks",
+      `${Number.isFinite(repository.stars) ? repository.stars.toLocaleString("en-US") : "n/a"} / ${Number.isFinite(repository.forks) ? repository.forks.toLocaleString("en-US") : "n/a"}${repository.license ? `   |   License: ${repository.license}` : ""}`,
+    );
+    keyValue(doc, "Last updated", formatDate(repository.updatedAt));
+    if (data.truncated)
+      paragraph(
+        doc,
+        "GitHub truncated this repository's file listing because it is very large; counts are lower bounds.",
+        { size: 9, color: "#fbbf24" },
+      );
+    heading(doc, "What the project does");
+    paragraph(doc, evidence.readmePurpose.slice(0, Math.round(900 * Math.max(scale, 0.6))));
+    if (analysis.problemStatement && analysis.problemStatement !== evidence.readmePurpose) {
+      heading(doc, "Problem it addresses", 11);
+      paragraph(doc, analysis.problemStatement.slice(0, 500));
     }
-    doc.moveDown(0.35);
-  });
-  if (groqAnalysis?.workflows.length) {
-    doc.moveDown(0.4).font("Helvetica-Bold").fontSize(11).text("Analyzed workflow notes");
-    addList(doc, groqAnalysis.workflows, { max: 8 });
+    if (analysis.objectives.length) {
+      heading(doc, "Objectives", 11);
+      bullets(doc, analysis.objectives, { max: cap(5), size: 9.5 });
+    }
+    if (reportFeatures.length) {
+      heading(doc, "Main capabilities", 11);
+      bullets(
+        doc,
+        reportFeatures.slice(0, cap(6)).map((feature) => {
+          // Prefer the README's own wording; fall back to a one-line source-derived summary.
+          const description =
+            feature.summary ||
+            (/^Declared in the README/.test(feature.detail)
+              ? ""
+              : firstSentence(feature.detail, 110));
+          return description ? `${feature.title} - ${description}` : feature.title;
+        }),
+        { size: 9.5 },
+      );
+    }
+    paragraph(doc, analysisMode, { size: 8.5, color: COLORS.muted, italic: true });
+
+    // 3. Technology stack
+    reportPage(
+      "Technology stack",
+      "The languages, frameworks and tools the project is built with.",
+    );
+    heading(doc, "Languages");
+    languages.length
+      ? languageBars(doc, languages, cap(6))
+      : paragraph(doc, "No recognized language extensions were found.");
+    heading(doc, "Frameworks, libraries and tooling");
+    if (allTech.length) {
+      const columns = [
+        { label: "Area", width: 105 },
+        { label: "Technology", width: 135 },
+        { label: "How it was detected", width: 250 },
+      ];
+      tableHeader(doc, columns);
+      [...allTech]
+        .sort(
+          (a, b) =>
+            Number(Boolean(a.inferred)) - Number(Boolean(b.inferred)) ||
+            a.category.localeCompare(b.category),
+        )
+        .slice(0, cap(16))
+        .forEach((tech, index) =>
+          tableRow(
+            doc,
+            columns,
+            [
+              tech.category,
+              tech.name,
+              tech.inferred
+                ? `Declared (${firstSentence(tech.source, 70)})`
+                : `Confirmed: ${firstSentence(tech.source, 80)}`,
+            ],
+            index % 2 === 1,
+          ),
+        );
+      if (allTech.length > cap(16))
+        paragraph(doc, `... and ${allTech.length - cap(16)} more technologies.`, {
+          size: 8.5,
+          color: COLORS.muted,
+        });
+    } else {
+      paragraph(
+        doc,
+        "No framework or library could be confirmed from the inspected manifests and source.",
+      );
+    }
+
+    // 4. Architecture
+    reportPage("Architecture", "How the project is organized and how its parts relate.");
+    paragraph(doc, analysis.architecture || evidence.repositoryType);
+    heading(doc, "Layers", 11);
+    const isApplication =
+      evidence.architecture.frontend ||
+      evidence.architecture.backend ||
+      evidence.architecture.database;
+    bullets(
+      doc,
+      isApplication
+        ? [
+            evidence.architecture.frontend
+              ? `Frontend: ${evidence.pageFiles.length || evidence.frontendFiles.length} page/UI source files (e.g. ${evidence.frontendFiles
+                  .slice(0, 2)
+                  .map((path) => shortPath(path, 40))
+                  .join(", ")}).`
+              : "Frontend: no browser-facing source was verified.",
+            evidence.architecture.backend
+              ? `Backend: ${evidence.routeFiles.length} file(s) declare HTTP endpoints (e.g. ${
+                  evidence.routeFiles
+                    .slice(0, 2)
+                    .map((path) => shortPath(path, 40))
+                    .join(", ") || "n/a"
+                }).`
+              : "Backend: no server endpoint declarations were verified.",
+            evidence.architecture.database
+              ? "Data: models, schema, or database-client usage found in the inspected source."
+              : "Data: no persistence implementation was found.",
+          ]
+        : [
+            "This is not a client/server application: it is organized as modules that call each other directly.",
+          ],
+      { size: 9.5 },
+    );
+    if (analysis.communication) {
+      heading(doc, "How the parts communicate", 11);
+      paragraph(doc, analysis.communication, { size: 9.5 });
+    }
+    if (evidence.modules.length) {
+      heading(doc, "Main modules", 11);
+      bullets(
+        doc,
+        evidence.modules.slice(0, cap(7)).map(
+          (module) =>
+            `${module.name === "(root)" ? "Root files" : module.name}: ${module.files.length} source file(s), e.g. ${module.files
+              .slice(0, 2)
+              .map((path) => shortPath(path, 44))
+              .join(", ")}`,
+        ),
+        { size: 9.5 },
+      );
+    }
+
+    // 5. How it works
+    reportPage(
+      "How it works",
+      "Entry points, how to run the project, and the flows found in source.",
+    );
+    if (evidence.run.entryPoints.length) {
+      heading(doc, "Entry points", 11);
+      bullets(doc, evidence.run.entryPoints.slice(0, cap(5)), { size: 9.5 });
+    }
+    if (evidence.run.commands.length) {
+      heading(doc, "Getting it running (from the README)", 11);
+      evidence.run.commands.slice(0, Math.max(1, cap(3))).forEach((block) => codeBlock(doc, block));
+    }
+    const scriptEntries = Object.entries(evidence.run.scripts);
+    if (scriptEntries.length) {
+      heading(doc, "Project scripts", 11);
+      bullets(
+        doc,
+        scriptEntries.slice(0, cap(7)).map(([name, command]) => `${name}: ${command}`),
+        { size: 9 },
+      );
+    }
+    if (workflowItems.length) {
+      heading(doc, "Request and data flow found in source", 11);
+      workflowItems.slice(0, cap(4)).forEach(([title, steps]) => {
+        doc.fillColor(COLORS.cyan).font("Helvetica-Bold").fontSize(9.5);
+        ensureSpace(doc, 30);
+        doc.text(pdfSafe(title), LEFT, doc.y, { width: WIDTH });
+        bullets(doc, steps, { max: cap(5), size: 9 });
+      });
+    } else if (
+      !evidence.run.entryPoints.length &&
+      !evidence.run.commands.length &&
+      !scriptEntries.length
+    ) {
+      paragraph(
+        doc,
+        "No run instructions, scripts, entry points or request flows could be verified from the inspected files.",
+      );
+    } else if (!isApplication) {
+      paragraph(
+        doc,
+        "No request flow applies: this project is used by importing or invoking its modules rather than by running a server.",
+        { size: 9, color: COLORS.muted, italic: true },
+      );
+    }
+    if (analysis.workflows.length) {
+      heading(doc, "Additional flow notes", 11);
+      bullets(doc, analysis.workflows, { max: cap(4), size: 9 });
+    }
+
+    // 6. Structure
+    reportPage(
+      "Repository structure",
+      "What lives where, and how much of it this report inspected.",
+    );
+    heading(doc, "Top-level layout");
+    bullets(
+      doc,
+      topLevel
+        .slice(0, cap(16))
+        .map(
+          ([name, info]) =>
+            `${name}${info.dir ? "/" : ""} - ${info.dir ? `${info.files} file${info.files === 1 ? "" : "s"}` : "file"}`,
+        ),
+      { size: 9.5 },
+    );
+    if (topLevel.length > cap(16))
+      paragraph(doc, `... and ${topLevel.length - cap(16)} more entries.`, {
+        size: 9,
+        color: COLORS.muted,
+      });
+    heading(doc, "Composition", 11);
+    bullets(
+      doc,
+      [
+        `${evidence.artifactCounts.code} code, ${evidence.artifactCounts.data} data, ${evidence.artifactCounts.documentation} documentation and ${evidence.artifactCounts.infrastructure} configuration files were inspected.`,
+        `${evidence.testFiles.length} test file(s) found.`,
+        `${reportSelection.inspected.length} of ${fileCount} repository files were read for this report${reportSelection.failed.length ? `; ${reportSelection.failed.length} could not be loaded` : ""}.`,
+      ],
+      { size: 9.5 },
+    );
+
+    // Project health: derived from standard project files in the tree
+    {
+      const health = computeHealth(tree);
+      heading(doc, `Project health: ${health.score}/100 (grade ${health.grade})`, 11);
+      const present = health.checks.filter((check) => check.passed).map((check) => check.label);
+      const missing = health.checks.filter((check) => !check.passed);
+      bullets(
+        doc,
+        [
+          `Present: ${present.length ? present.join(", ") : "none of the standard project files"}.`,
+          ...(missing.length
+            ? [
+                `Missing: ${missing
+                  .slice(0, cap(6))
+                  .map((check) => check.label)
+                  .join(", ")}${missing.length > cap(6) ? ", ..." : ""}.`,
+              ]
+            : []),
+          health.note,
+        ],
+        { size: 9.5 },
+      );
+    }
+
+    // 7. Features
+    reportPage(
+      "Key features",
+      "Capabilities identified from the README, endpoints, pages, modules and tests.",
+    );
+    if (reportFeatures.length) {
+      const columns = [
+        { label: "Feature", width: 135 },
+        { label: "Status", width: 95 },
+        { label: "What the evidence shows", width: 260 },
+      ];
+      tableHeader(doc, columns);
+      reportFeatures.slice(0, cap(12)).forEach((feature, index) => {
+        tableRow(
+          doc,
+          columns,
+          [
+            feature.title,
+            feature.status,
+            `${firstSentence(feature.detail, 170)}${
+              feature.evidence.length
+                ? ` [${feature.evidence
+                    .slice(0, 2)
+                    .map((path) => shortPath(path, 34))
+                    .join(", ")}]`
+                : ""
+            }`,
+          ],
+          index % 2 === 1,
+          1,
+        );
+      });
+    } else {
+      paragraph(doc, "No feature could be verified from the bounded source inspection.");
+    }
+    if (evidence.planned.length) {
+      heading(doc, "Documented future scope", 11);
+      bullets(doc, evidence.planned, { max: cap(5), size: 9.5 });
+    }
+
+    // 8. Implementation details
+    reportPage("Implementation details", "Where the main capabilities live in source.");
+    if (aiFeatures.some((feature) => feature.implementation.length)) {
+      aiFeatures.slice(0, cap(6)).forEach((feature, index) => {
+        ensureSpace(doc, 60);
+        doc
+          .fillColor(COLORS.cyan)
+          .font("Helvetica-Bold")
+          .fontSize(10.5)
+          .text(pdfSafe(`${index + 1}. ${feature.name} - ${feature.status}`), LEFT, doc.y, {
+            width: WIDTH,
+          });
+        paragraph(doc, firstSentence(`${feature.purpose} ${feature.behavior}`, 220), { size: 9 });
+        feature.implementation
+          .slice(0, 3)
+          .forEach((item) =>
+            paragraph(
+              doc,
+              `${shortPath(item.path, 60)} :: ${item.symbol} - ${firstSentence(item.details, 120)}`,
+              { size: 8.5, color: COLORS.muted },
+            ),
+          );
+      });
+    } else if (reportFeatures.length) {
+      reportFeatures.slice(0, cap(7)).forEach((feature, index) => {
+        ensureSpace(doc, 60);
+        doc
+          .fillColor(COLORS.cyan)
+          .font("Helvetica-Bold")
+          .fontSize(10.5)
+          .text(pdfSafe(`${index + 1}. ${feature.title}`), LEFT, doc.y, { width: WIDTH });
+        implementationFor(feature)
+          .slice(0, 2)
+          .forEach((item) => {
+            const details = [
+              item.endpoints.filter((endpoint) => !endpoint.startsWith("CLIENT")).length
+                ? `endpoints ${item.endpoints
+                    .filter((endpoint) => !endpoint.startsWith("CLIENT"))
+                    .slice(0, 3)
+                    .join(", ")}`
+                : "",
+              item.classes.length ? `types ${item.classes.slice(0, 4).join(", ")}` : "",
+              item.functions.length ? `functions ${item.functions.slice(0, 4).join(", ")}` : "",
+              item.sql.length ? "SQL statements" : "",
+              item.auth ? "auth-related code" : "",
+            ].filter(Boolean);
+            paragraph(
+              doc,
+              `${shortPath(item.path, 56)}${details.length ? ` - ${details.join("; ")}` : ""}`,
+              { size: 8.5, color: COLORS.muted },
+            );
+          });
+        if (!implementationFor(feature).length)
+          paragraph(doc, firstSentence(feature.detail, 160), { size: 8.5, color: COLORS.muted });
+      });
+    } else {
+      paragraph(doc, "No recognized important files were found.");
+    }
+
+    // 9. Technical analysis and limitations
+    reportPage(
+      "Technical analysis and limitations",
+      "Observations, notable integrations, and what could not be verified.",
+    );
+    heading(doc, "Observations");
+    bullets(
+      doc,
+      analysis.technicalAnalysis.length
+        ? analysis.technicalAnalysis
+        : ["Analysis is limited to the verified files and metadata in this report."],
+      { max: cap(5), size: 9.5 },
+    );
+    if (analysis.advancedFeatures.length) {
+      heading(doc, "Integrations and advanced behavior", 11);
+      bullets(doc, analysis.advancedFeatures, { max: cap(4), size: 9.5 });
+    }
+    heading(doc, "Limitations", 11);
+    bullets(
+      doc,
+      analysis.limitations.length
+        ? analysis.limitations
+        : [
+            "The report uses a bounded source selection and may not verify every repository feature.",
+          ],
+      { max: cap(5), size: 9.5 },
+    );
+
+    // 10. Conclusion
+    reportPage("Conclusion", "The project in short.");
+    bullets(
+      doc,
+      [
+        `${repository.name} is a ${evidence.repositoryType.toLowerCase()}${data.stats?.primaryLanguage ? ` written mainly in ${data.stats.primaryLanguage}` : ""}.`,
+        `It uses ${
+          allTech
+            .slice(0, 5)
+            .map((tech) => tech.name)
+            .join(", ") || "no frameworks that could be confirmed"
+        }.`,
+        `${evidence.features.length} capabilit${evidence.features.length === 1 ? "y was" : "ies were"} identified; ${evidence.routeFiles.length} file(s) declare HTTP endpoints and ${evidence.testFiles.length} test file(s) were found.`,
+        ...(analysis.conclusion ? [analysis.conclusion] : []),
+      ],
+      { max: cap(6) },
+    );
+    const future = [...analysis.futureScope, ...evidence.planned].slice(0, cap(6));
+    if (future.length) {
+      heading(doc, "Future scope", 11);
+      bullets(doc, future, { size: 9.5 });
+    }
+
+    const pages = doc.bufferedPageRange().count;
+    writeFooters(doc, url);
+    doc.end();
+    return finished.then((buffer) => ({ buffer, pages }));
   }
-  doc.moveDown(0.5);
-  doc.font("Helvetica-Bold").fontSize(11).text("Language distribution");
-  languages.length ? addList(doc, languages.map(([name, count]) => `${name}: ${count} files (${Math.round((count / Math.max(fileCount, 1)) * 100)}% of recognized files)`), { max: 12 }) : doc.font("Helvetica").fontSize(10).text("Not available.");
 
-  reportPage(doc, "Advanced features and integrations", "Additional capabilities verified or marked uncertain from the bounded source evidence.");
-  if (groqAnalysis?.advancedFeatures.length) addList(doc, groqAnalysis.advancedFeatures, { max: 10 });
-  else addList(doc, ["No additional advanced feature was verified by the deterministic source scan."]);
-
-  reportPage(doc, "Technical analysis", "Facts are separated from analytical observations and uncertainty.");
-  if (groqAnalysis?.technicalAnalysis.length) addList(doc, groqAnalysis.technicalAnalysis, { max: 10 });
-  else addList(doc, ["Technical analysis is limited to the verified files and repository metadata listed in this report."]);
-  addList(doc, [
-    `Verified source files inspected: ${files.length}.`,
-    `Verified route/controller/model counts: ${evidence.routeFiles.length}/${evidence.controllerFiles.length}/${evidence.modelFiles.length}.`
-  ]);
-
-  reportPage(doc, "Limitations and future scope", "Unverified or documented-only capabilities are not presented as implemented.");
-  addList(doc, groqAnalysis?.limitations.length
-    ? groqAnalysis.limitations
-    : ["The report uses a bounded source selection and may not verify every repository feature."]);
-  if (groqAnalysis?.futureScope.length) {
-    doc.moveDown(0.5).font("Helvetica-Bold").fontSize(11).text("Future scope");
-    addList(doc, groqAnalysis.futureScope, { max: 10 });
-  } else if (evidence.planned.length) {
-    doc.moveDown(0.5).font("Helvetica-Bold").fontSize(11).text("Documented future scope");
-    addList(doc, evidence.planned, { max: 10 });
+  // Auto-fit: aim for a 10-page report. Long repositories are rendered with progressively tighter caps.
+  const TARGET_PAGES = 10;
+  let result = null;
+  for (const scale of [1, 0.75, 0.55, 0.4, 0.3]) {
+    result = await render(scale);
+    if (result.pages <= TARGET_PAGES) break;
   }
-
-  reportPage(doc, "Conclusion and project summary", "Source-backed project understanding.");
-  addList(doc, [
-    `Fact: GitHub returned ${fileCount} files and ${folders.length} folders in the analyzed tree.`,
-    `Fact: The default branch is ${safeText(repository.defaultBranch)}.`,
-    `Fact: ${evidence.features.length} feature candidates were identified from inspected source and documentation.`,
-    `Observation: ${evidence.routeFiles.length} route files, ${evidence.controllerFiles.length} controllers, and ${evidence.modelFiles.length} models were inspected.`,
-    "Observation: Technology labels and feature descriptions are source-backed; Groq explanations are constrained to the supplied evidence.",
-    ...(groqAnalysis?.limitations.length ? [`Limitations: ${groqAnalysis.limitations.join(" ")}`] : ["Limitation: The report uses a bounded source selection and may not verify every repository feature."]),
-    ...(groqAnalysis?.futureScope.length ? [`Future scope: ${groqAnalysis.futureScope.join(" ")}`] : []),
-    groqAnalysis?.conclusion || "The report summarizes the repository using real metadata, tree data, and bounded source inspection."
-  ], { max: 12 });
-
-  const range = doc.bufferedPageRange();
-  for (let index = 0; index < range.count; index += 1) {
-    doc.switchToPage(range.start + index);
-    writeFooter(doc, url, index + 1);
-  }
-  prependPageBackgrounds(doc);
-  doc.end();
-  return new Promise((resolve) => doc.on("end", () => resolve(Buffer.concat(chunks))));
+  return result.buffer;
 }
 
 module.exports = {
   generatePdfReport,
+  pdfSafe,
   cleanReadmeMarkdown,
   classifyFileRole,
   extractSourceSignals,
   extractProjectEvidence,
-  classifyRepositoryType
+  classifyRepositoryType,
 };

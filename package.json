@@ -9,7 +9,14 @@
     "build:dev": "vite build --mode development",
     "preview": "vite preview",
     "lint": "eslint .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "server": "node server/server.js",
+    "test": "npm run test:server && npm run test:web",
+    "typecheck": "tsc --noEmit",
+    "start": "node server/start.js",
+    "build:node": "NITRO_PRESET=node-server vite build",
+    "test:web": "vitest run",
+    "test:server": "npm --prefix server test"
   },
   "overrides": {
     "rolldown": "1.2.1"
@@ -81,10 +88,12 @@
     "eslint-plugin-react-hooks": "^5.2.0",
     "eslint-plugin-react-refresh": "^0.4.20",
     "globals": "^15.15.0",
+    "jsdom": "^31.0.1",
     "nitro": "3.0.260603-beta",
     "prettier": "^3.7.3",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.56.1",
-    "vite": "8.1.5"
+    "vite": "8.1.5",
+    "vitest": "^3.2.7"
   }
 }
