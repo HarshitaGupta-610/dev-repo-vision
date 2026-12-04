@@ -14,6 +14,10 @@
 - Backend test suite (45 tests, in-memory GitHub/Groq fake) and frontend unit tests (25, Vitest).
 - One-click example repositories on the landing page; README with screenshots, architecture diagram and API reference; MIT license.
 
+- Insights tab and API (`/api/github/insights`): health score, composition, tech stack, how to run, largest files; health checklist also appears in the PDF.
+- Lens Agent graceful degradation to retrieval-only answers when the model is unavailable.
+- `npm --prefix server run doctor`: verifies GitHub, Groq key/models and the Lens Agent end to end, with fixes.
+
 ### Fixed
 - Lens Agent failed by default: `llama-3.3-70b-versatile` was retired by Groq (2026-08-16). Model fallback, reasoning-model
   parameters, JSON-mode recovery and oversized-prompt shrinking added.

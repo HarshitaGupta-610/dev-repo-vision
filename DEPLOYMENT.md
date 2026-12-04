@@ -32,6 +32,12 @@ The image runs as a non-root user, has a built-in `HEALTHCHECK`, and shuts down 
 
 TLS is terminated by your platform or reverse proxy; the app sets HSTS and other security headers via `helmet`.
 
+## 2b. Verify the deployment
+
+Run `npm --prefix server run doctor` (locally, or inside the container with `docker exec lensrepo node server/scripts/doctor.js`;
+`server/scripts` is included in the image). It checks Node, environment variables, GitHub access and quota, the Groq key and
+configured models, and runs the real Lens Agent on a small public repository, printing a fix for anything that fails.
+
 ## 3. Configuration
 
 All options are documented in [`.env.example`](.env.example). The essentials:

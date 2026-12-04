@@ -18,11 +18,13 @@ stack, architecture and how it works.
 | **Repository analysis** | Any public repo (private with a token), any URL form, any branch, including huge monorepos and branch names containing `/`. Language and file statistics. |
 | **Code explorer** | Lazy file viewer with syntax highlighting, line numbers and copy; folders-first file tree. |
 | **Search** | Searches file paths and file contents with noise (`node_modules`, lockfiles, minified bundles) filtered out. |
-| **Lens Agent** | Ask questions in plain English. Relevant files are selected, sent to Groq as line-numbered excerpts, and **every cited path and line is verified** against what was actually sent. |
+| **Lens Agent** | Ask questions in plain English. Relevant files are selected, sent to Groq as line-numbered excerpts, and **every cited path and line is verified** against what was actually sent. **Works even without an API key**: it then answers from retrieval alone (most relevant files, lines and snippets) instead of failing. |
+| **Insights** | Project health score (0-100, 13 weighted checks with fixes), file composition, language mix, tech stack (confirmed vs declared), how to run, largest files. |
 | **10-page PDF report** | About, Technology stack, Architecture, How it works (entry points, run commands, request flow), Structure, Features, Implementation, Analysis, Conclusion. Works for apps, libraries, CLIs and data repos. |
 | **Shareable links** | `/?repo=owner/name` opens an analysis directly; recent repositories are remembered in the browser. |
 
 ![Code explorer](docs/screenshots/explore.png)
+![Insights](docs/screenshots/insights.png)
 ![Search](docs/screenshots/search.png)
 
 ### The PDF report (pages 2-5 of a generated report)
@@ -70,6 +72,12 @@ npm run server                     # API      -> http://localhost:5000
 npm run dev                        # frontend -> http://localhost:5173
 ```
 
+**Verify your setup** (checks GitHub, Groq key + models and runs the real Lens Agent on a sample repo):
+
+```bash
+npm --prefix server run doctor
+```
+
 Accepted inputs: `https://github.com/owner/repo`, `.../tree/<branch>`, `github.com/owner/repo`, `owner/repo`, `.git` and SSH URLs.
 
 Deployment guides (Render, Railway, Fly.io, Cloud Run, VPS, split hosting) are in [DEPLOYMENT.md](DEPLOYMENT.md).
@@ -93,6 +101,7 @@ Every option is documented in [`.env.example`](.env.example). The essentials:
 | `GET` | `/api/github/file?owner&repo&path&branch?` | File content |
 | `GET` | `/api/github/search?owner&repo&q&branch?` | Path and content search |
 | `POST` | `/api/github/ask` | `{ owner, repo, question, sessionId, history, branch? }` -> `{ answer, sources[] }` |
+| `GET` | `/api/github/insights?owner&repo&branch?` | Health score, composition, tech stack, how to run |
 | `GET` | `/api/github/report.pdf?owner&repo&branch?` | 10-page PDF report |
 | `GET` | `/api/health`, `/api/ready` | Liveness / readiness (no secrets) |
 
@@ -104,6 +113,7 @@ Errors are JSON `{ success: false, error }` with meaningful status codes (400, 4
   model invents are dropped. The report separates *verified in source* from *only documented* (e.g. README claims).
 - **No per-repo hardcoding.** Query understanding, technology detection and feature extraction are table- and pattern-based
   and tested on Go, Rust, Java, Ruby, PHP, Python, JS/TS, docs-only and 3,000-file repositories.
+- **Graceful degradation.** No key, an invalid key, a retired model or an unusable answer never produce a dead end: the Lens Agent falls back to retrieval-only answers with the relevant files and lines.
 - **Resilient LLM layer.** Model fallback chain, JSON-mode recovery, automatic context shrinking on token-limit errors, and
   precise error codes surfaced to the user.
 - **API-quota friendly.** File contents are read from `raw.githubusercontent.com`, the tree is cached with a bounded TTL
@@ -114,7 +124,7 @@ Errors are JSON `{ success: false, error }` with meaningful status codes (400, 4
 ## Testing
 
 ```bash
-npm test             # backend (45) + frontend (25) tests; no network or API keys needed
+npm test             # backend (49) + frontend (26) tests; no network or API keys needed
 npm run lint && npm run typecheck && npm run build:node
 ```
 
