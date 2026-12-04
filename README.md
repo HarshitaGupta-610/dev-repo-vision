@@ -5,7 +5,6 @@ LensRepo is an AI-powered GitHub repository analyzer that simplifies understandi
 Instead of manually navigating through hundreds of files, developers can simply enter a GitHub repository URL and let LensRepo analyze the codebase, extract meaningful insights, and answer questions using an AI-powered assistant with verified file and line references.
 
 ---
-<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/c9ce9f49-2732-42c7-b992-43963a91917f" />
 
 
 ## 🌐 Live Demo
@@ -53,7 +52,8 @@ Share repository analysis through direct URLs and revisit recently explored repo
 
 ## 🏗️ System Architecture
 
-![LensRepo System Architecture](docs/screenshots/architecture.png)
+<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/c9ce9f49-2732-42c7-b992-43963a91917f" />
+
 
 LensRepo follows a client-server architecture integrated with external services for repository access, AI-powered analysis, and report generation.
 
